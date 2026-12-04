@@ -8,9 +8,12 @@
 ![daily compat](https://img.shields.io/github/actions/workflow/status/TOBYCAI/dsh-sessions-manager/compat.yml?branch=main&label=daily-compat&style=flat-square)
 ![DSH plugin](https://img.shields.io/badge/DSH-plugin-4d6bfe?style=flat-square)
 
-DSH gives you exactly one way to close out a session: archive it. You can't delete one, can't move it to another workspace, can't tell which session spawned which, and have no idea which forgotten conversation is sitting on a few hundred megabytes of disk.
 
-This plugin fills those gaps. A new panel under Settings, four extra items in the sidebar's session ⋯ menu. Deletes land in a recycle bin first, so a wrong click is recoverable. Moving a session across workspaces no longer means starting a new conversation. Subagents and forks become visible, and empty sessions can be cleaned up in bulk. Reads and writes go through DSH's official surface. The host isn't forked or patched.
+Use Settings → 会话管理 for session history, the recycle bin and workspace membership. In the sidebar, open a session menu to star it or select a parent’s numeric badge to expand its visible subagents.
+
+## Compatibility build: 3.8.2-team.4
+
+On DSH 0.2.2-rc.5, workspace membership and archive/restore belong to the native registry. An existing path alone never assigns a session to that workspace. Ordinary views exclude archived trees, including from warming and cached titles. An optional `visibleSessionDirectory` service can supply complete coverage, including unassigned offline sessions. It must exclude archived subtrees at source and declare `contract: 'visible-session-directory/v1'`. Its synchronous `capture()` returns `{rows: [{header}], confirm(): void}` with unique IDs. Confirmation must throw if the original snapshot is no longer current. No per-ID file scan fills missing size or timestamp data. Source failures, replacement and stale captures abort the current read rather than falling back to a global scan. Without this service, rc.5 can verify previously known and workspace-accounted ids when an archive exists, but an unseen, unassigned offline session may be absent. `directoryComplete: false` means partial, not zero. Use the explicit history view for archived sessions. Native rows are not replaced. Cross-workspace moves are unavailable. The following install commands refer to upstream; this compatibility build is identified by its pinned source revision.
 
 ## Install
 
@@ -39,33 +42,26 @@ To remove it: `dsh plugin --profile desktop remove dsh-sessions-manager`. No ses
 
 | Where | What's added |
 |---|---|
-| Sidebar session ⋯ menu | Mark unread, star / unstar, move session, delete session |
-| Sidebar parent rows | "▸ N 子代理" folding, a green "⑂ 分支" badge |
-| Settings → 会话管理 | Every session, with search, filters, details and batch actions |
+| Sidebar session ⋯ menu | Mark unread, star / unstar, delete session |
+| Sidebar parent rows | Numeric subagent disclosure and fork marker |
+| Settings → 会话管理 | Search, filters, details and batch actions |
 | Same panel → Recycle bin | Deleted sessions, restorable or purgeable |
 
 ## Sidebar
 
 ### The ⋯ menu
 
-Four items, slotted between DSH's own by risk. Pin, rename, fork, copy Session ID and archive stay exactly as they were.
+Native actions such as pin, rename and archive are unchanged.
 
 - **Mark unread** (top). The status dot turns blue, and the mark clears itself when you open the session. The blue dot is clickable too, and clicking it clears the mark.
-- **Star / unstar**. Once a session is starred the item reads "取消收藏" instead, and clicking it switches back — the same switch and the same store as the star at the left of a row in the panel: a change made from the menu shows up in the panel as soon as it opens, while a change made in the panel can take up to half a minute to reach the menu (it caches session state for 30 s).
-- **Move session** (below Archive). A workspace list opens to the right; pick one and it moves. The workspace it's already in is labeled "当前" and can't be picked.
+- **Star / unstar** reads the named session only. If the value is unavailable, no toggle is offered.
 - **Delete session** (bottom, in red). Goes to the recycle bin, not an immediate physical delete.
 
 Since `0.2.2` the host renders this menu in a portal, so walking up the DOM no longer reaches the session row. The plugin registers through the official `ctx.contextMenus.register({ target: 'session' })` instead. The session id is handed over by the host, and nothing depends on DOM shape. On `0.1.7` through `0.2.1`, where that service doesn't exist, it falls back to DOM injection.
 
-### Dragging to another workspace
-
-Besides the menu, you can drag a session row onto a workspace heading and drop it there. The target highlights, dropping it back where it came from is refused, and failures report themselves.
-
-Hold the drag near the top or bottom edge of the sidebar list and it scrolls. It speeds up the closer you get and stops at either end, which puts a workspace heading outside the viewport within reach.
-
 ### Subagents and branches
 
-DSH's sidebar deliberately doesn't render subagent rows. The plugin reads the official header fields (`origin: 'subagent'`, `parentSession`, `delegationDepth`) and injects those rows under their parent: a "▸ N 子代理" badge shows up when the parent row is selected or hovered, clicking it expands the indented children, clicking a child opens that subagent through the official API. Delete a subagent and the folded list shrinks with it.
+The numeric badge is a button: focus it and press Enter or Space, or click it, to expand or collapse visible subagents. Its accessible name includes the count and its expanded state is exposed separately.
 
 Forked sessions carry a green "⑂ 分支" badge; hover to see which session they came from.
 
@@ -120,19 +116,18 @@ The "Grouping" dropdown has two options:
 A few rules worth knowing while you're in lineage view:
 
 - Branch groups are ordered by creation time, oldest first, and the source row stays where it was.
-- When the parent is filtered out, archived or deleted, the group header degrades to `来源：<short id>` and no row is lost. So a "来源：" header showing up in the Active view is expected, not a bug.
+- A filter may hide a source row; archived ancestors and their branches are excluded from ordinary views.
 - Subagents don't take top-level rows: they're left out of the All / Active / Archived / Empty counts and out of select-all.
 - Subagents whose parent isn't in the current list collect into a "未归属的子代理会话" card at the end, collapsed by default and auto-expanded by a search hit. The list never fills up with rows of "(untitled)".
 
 ### Batch actions
 
-Once anything is selected you can archive, restore, delete or move in bulk. Archiving takes sessions out of the sidebar; restoring puts them back into their original workspace group.
+Once anything is selected you can archive, restore, or delete in bulk. Archiving takes sessions out of the sidebar; restoring puts them back into their original workspace group.
 
 The action bar pins to the top of the panel, so a long list doesn't make you scroll back up.
 
 Select-all only covers rows that render and can be checked individually. Folded subagents, gathered branch members and "来源：" headers are excluded, so you can't select something you can't see. Batch delete cascades to subagents and says how many it took along.
 
-"Move selected…" reuses the single-move sheet: existing workspace, new directory, or the native directory picker. One failure doesn't block the rest, and each failure is reported on its own.
 
 ### Stars, tags, saved filters
 
@@ -169,22 +164,11 @@ The bin index is a versioned schema with serialized, atomic writes; older array 
 
 ## Two things that aren't obvious
 
-### Moving a session that's currently open
+### Historical move requests
 
-Every session log has a single-writer lock. The moment a session is opened, even by selecting it, the agent loop owns its write handle. The host exposes no "close session" action, and that ownership is released only when the DSH process exits. Switching away doesn't release it. Waiting doesn't either.
+The native registry supports ordering inside a workspace, not relocating an existing session’s immutable header to another workspace. This build refuses single and batch moves. It does not rewrite logs, create a destination, enqueue, or retry on startup, release or a timer.
 
-Forcing the move at that point is dangerous: the live writer keeps appending to the old file and re-creates a shell at the old path.
-
-So held-open sessions get queued instead:
-
-- The request doesn't fail. The session goes into a queue (`~/.dsh/sessions-manager/pending-moves.json`) and the UI says "queued", which is the truth.
-- The plugin retries densely right after startup (0, 1, 3, 6, 12, 30 s), because it has to win the race against the browser opening those sessions. After that it falls back to every 2 minutes, and fires whenever the host releases a session.
-- Up to 50 entries. An entry that fails five times for **non-lock** reasons is dropped and logged; failures within the first 30 s after startup don't count, so a startup race can't quietly eat your queue.
-- While the queue isn't empty, the panel shows a "待移动队列" section where you can cancel entries one by one.
-- A background completion or a final give-up becomes a notice, surfaced as a toast the next time a DSH page opens (give-ups carry the reason). Notices stay on the server until acknowledged, up to 20 of them and at most 7 days, so closing the page early doesn't lose one.
-
-To get one moved: request the move (it queues), restart DSH, and **don't open that session first**. It completes a few seconds after startup. Unfinished entries survive restarts.
-
+The pending-move view lets you inspect historical requests. Only a pending request with the same session id and request id can be cancelled. An unknown outcome or changed request remains intact.
 ### What counts as an empty session
 
 Since `0.1.3` the log header grew, and creating a session always writes a lifecycle-metadata frame first, so guessing "does it have content" from size no longer works. The plugin looks at event types instead: candidates go through official decoding, and a session is empty only when there is no content event beyond the header. Decode failures count as non-empty, on the principle that keeping one extra beats deleting something real.
@@ -195,7 +179,7 @@ The check stays off the data path: sidebar data answers on the first tick, empti
 
 The plugin hides empty rows in the sidebar, but **the current session is never hidden**. A conversation you just created has to be visible. Upstream filters only the rows it already knows are blank and that aren't the current one; for cold sessions with no projection-cache record it treats them as unknown, i.e. non-empty, and this plugin covers the rest. Managing them lives in the panel's Empty view.
 
-## Screenshots
+## Upstream screenshots (older UI)
 
 <details>
 <summary>Expand for the 10 screenshots (sidebar menu / sidebar subagent folding / settings panel / batch move / empty view / auto-archive / storage usage / starred / recycle bin / session details)</summary>
@@ -224,7 +208,6 @@ The plugin hides empty rows in the sidebar, but **the current session is never h
 
 ## Known limitations
 
-- **An open session can't be moved without a restart.** Upstream doesn't release write ownership, so it queues until the process exits.
 - **Rolling the runtime back makes recently opened sessions unreadable.** Log migration is one-way: once a session has been opened on a newer runtime, an older one has no decoder for it. Back up `~/.dsh/sessions` before a rollback. Migration keeps the original files, so a session directory legitimately holds `session.jsonl.zstd` next to a higher-generation `session.vN.jsonl.zstd`; the plugin reads the highest generation actually on disk.
 - **Corrupted old logs can't be repaired.** The runtime migrates supported old logs only, and refuses unknown events or damaged data without repairing anything. Those sessions surface as `SessionFormatUnsupportedMigrationError` or `SessionFormatError`. The plugin has no repair path and reports what it sees.
 - **The sidebar doesn't reorder.** Subagent rows are injected, not sorted into a new tree. See above.
@@ -237,7 +220,7 @@ The plugin hides empty rows in the sidebar, but **the current session is never h
 
 Works on DSH Desktop and `dsh web` with the same host + client, and on macOS / Windows / Linux, anywhere DSH runs. The host is built as Node ESM targeting `node22`, the browser half is React, and neither depends on OS-specific APIs.
 
-| Runtime | Status | What this version did |
+| Upstream runtime | Upstream verification | Baseline behavior (before this compatibility build) |
 |---|---|---|
 | `0.2.2-rc.5` / `rc.4` | verified | Upstream spent these two releases on model refusal handling, the default server-side search provider, and the LiveShare fix. Session format, the projection cache, `contextMenus`, and the design tokens are byte-identical, so no plugin behaviour changed. This version diffs all 88 runtime packages one by one: only 5 have real code changes (`dsh-base` composition defaults, `dsh-tool-web`, `dsh-tool-cordis` web API docs, `dsh-tmux-context`, `dsh-experimental-liveshare`), and none of them touch the session surface. Every in-code version assumption was re-checked too: cold titles still come from the official persisted projection cache, the blank-detection event allowlist still matches the official `KNOWN_SESSION_EVENT_TYPES` entry for entry, and the 1 s menu resolution budget with the duplicate-registration throw are both unchanged |
 | `0.2.2-rc.3` | verified | Left-nav icon uses the official `settings.section.icon` slot; menu resolution is synchronous with a pre-warmed snapshot (rc.3 gives async `resolve` a 1 s budget); duplicate registration guarded (rc.3 throws on the same id twice); design tokens moved to current names; blank detection covers the 0.2.2 state events; cold titles come from the official persisted projection cache (`sessionProjectionCache`, zero I/O), whose `blank` is used as a one-way pre-filter, and blank sidebar rows now match upstream by hiding everything except the current session |
@@ -253,7 +236,6 @@ Unverified future runtimes get only the safely recognisable subset. The panel's 
 
 - **Restoring from the bin** first confirms the underlying session still exists (live / `stat` / list, three levels). Gone returns `DSM_SESSION_MISSING`, already purged returns `DSM_SESSION_PURGED`, index present but log vanished returns `DSM_SESSION_LOG_MISSING`; when the location can't be verified it says `unverified` rather than pretending. Restoring into a deleted workspace succeeds and notes that the session is temporarily ungrouped.
 - **Permanent delete / empty bin / automatic purge**: the official contract has no delete API, so this keeps the legacy half-official route: three guarded derivations from the backend instance's storage root (root → session-directory layout → session-id ownership check), then the directory is removed and re-checked with the official `stat`. Sessions with active writes are refused (409). If derivation fails (say the storage root can't be established) the capability is disabled with a reason rather than deleting blind. Sibling generations in the same directory go too, otherwise DSH falls back to an older one and the delete accomplishes nothing.
-- **Cross-workspace moves** primarily replay official `create` + `append` events: a write-ownership probe refuses sessions DSH holds for writing, revision checks bracket the write, and a backup rollback guarantees no half-moved state. When the backend carries a same-id ghost record, it falls back to rewriting the frame-0 cwd, verifying frame count and content byte for byte. Paths come from the same guarded derivation, and the workspace group index is rebuilt after the move, so no restart is needed. Because the runtime enforces "one project directory per session id", a move relocates the whole directory: the source is moved aside first (invisible to official scanning), the target is replayed and verified, and only then is the source removed. Superseded generations left in other project directories are reclaimed along the way, so a session never gets stuck as a cross-directory duplicate that can be neither moved nor deleted.
 - **Purge tombstones don't suppress new sessions.** If a session with the same id is created again, the tombstone steps aside and the new one shows up normally.
 - **Metadata caching**: change detection uses the official snapshot `revision` on newer runtimes (comparable within one process only, never written to a cross-restart cache file) and a `(mtime, size)` fingerprint on older ones. List cwd and creation time come straight from the snapshot header without reading the log; titles aren't read at page load either: a missing title renders blank and arrives from a background queue. A read failure and "this session truly has no title" are kept strictly apart: a failure writes no cache and is retried later (immediately once that log changes), so one transient failure never leaves a session stuck at "(untitled)".
 - **Auto-archive** finds no reliable "last active" signal on newer runtimes, so when idleness can't be proven the check is skipped (`no-activity-data`) instead of guessing.
@@ -288,7 +270,7 @@ src/handle-era-ops.js      SessionHandle-era operations (archive / move / perman
 src/handle-era-paths.js    guarded path derivation (root → directory layout → session-id ownership → highest generation)
 src/path-guard.js          log-path ownership checks (pure)
 src/active-session.js      active-session reporting (per-clientId buckets + 45s TTL)
-src/pending-moves.js       queued-move store (survives restarts, retry schedule)
+src/pending-moves.js       historical request inspection and exact cancellation
 src/move-notices.js        retention and acknowledgement of queued-move outcome notices
 src/auto-archive.js        auto-archive settings (schema v4) + the pure candidate rule
 src/storage-stats.js       storage usage aggregation (pure)
@@ -312,7 +294,7 @@ src/client/logic.js        unit-tested pure logic (folding, counting, filtering,
 
 | Method | Path | Description |
 |---|---|---|
-| POST | `/archived-sessions/sessions` | List every session (with archived flags) for the Session Manager panel |
+| POST | `/archived-sessions/sessions` | Visible sessions by default; `{includeArchived:true}` requests history |
 | POST | `/archived-sessions/list` | List archived sessions (skipping deleted / missing ones) |
 | POST | `/archived-sessions/archive` | Archive (hide) a single session |
 | POST | `/archived-sessions/archive-many` | Batch archive |
@@ -327,14 +309,15 @@ src/client/logic.js        unit-tested pure logic (folding, counting, filtering,
 | POST | `/archived-sessions/trash/settings` | Read or update the retention policy `{ retentionDays }` (0 / 7 / 30 / 90) |
 | POST | `/archived-sessions/trash/verify` | Verify that recycle-bin logs still exist |
 | POST | `/archived-sessions/workspaces` | List candidate target workspaces |
-| POST | `/archived-sessions/move` | Move a session to a target workspace `{ sessionId, targetPath }`; returns `{ queued: true }` and enqueues when DSH holds the session open |
-| POST | `/archived-sessions/move-many` | Batch cross-workspace move `{ sessionIds, targetPath }`. One failure never blocks the rest, failures are reported per session, held-open sessions land in `queued`, and indexes are rebuilt once at the end |
-| POST | `/archived-sessions/pending-moves` | Inspect the pending-move queue (held-open sessions are queued and complete on release) |
-| POST | `/archived-sessions/pending-moves/cancel` | Cancel queued moves `{ sessionIds }` |
+| POST | `/archived-sessions/move` | Unavailable; no new move or queue entry |
+| POST | `/archived-sessions/move-many` | Unavailable; rejects before relocating anything |
+| POST | `/archived-sessions/pending-moves` | Inspect historical requests; never replay |
+| POST | `/archived-sessions/pending-moves/cancel` | Cancel one exact pending `{sessionId, requestId}` |
 | POST | `/archived-sessions/pending-moves/notices/ack` | Acknowledge queued-move outcome notices (cleared after display; unacknowledged items are kept up to 7 days) |
 | POST | `/archived-sessions/details` | Session details (disk / stats / tools / fetch / files / lineage) `{ sessionId }` |
 | POST | `/archived-sessions/sidebar-state` | Authoritative titles, recycle-bin ids, purge tombstones, **lineage classification** (subagent / branch / empty flags), `warmPending` / `refinePending` (whether the title-warmup and empty-detection queues are still in flight), and `moveNotices` (queued-move outcomes; omitted when empty) |
 | POST | `/archived-sessions/lineage-tree` | Recursive subagent tree (data source for panel grouping and sidebar folding), already filtered against the recycle bin and tombstones |
+| POST | `/archived-sessions/menu-state` | Star and workspace state for one `{sessionId}` |
 | POST | `/archived-sessions/star/set` | Star / unstar `{ sessionId or sessionIds, starred }` |
 | POST | `/archived-sessions/tags/list` | Tag definitions + session→tag assignments `{ tags, assignments }` |
 | POST | `/archived-sessions/tags/create` | Create a tag `{ name }` (rejects duplicates / over 200, error carries a code) |

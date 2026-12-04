@@ -1,8 +1,4 @@
 // dsh-sessions-manager — client 纯判定逻辑。
-//
-// 侧栏增强里最容易随 DSH 上游变化出回归的两块判定抽到这里：
-// 拖拽可放置校验、fiber node → 会话/工作区识别。
-// 本模块不碰 DOM，node --test 直接可测（tests/client-logic.test.js）。
 
 // 权威标题只修正新出现 DOM 行的冷态标题。行一旦完成首次 paint，后续文本
 // 变化属于 DSH Core 的实时更新（例如重命名），插件不得再用轮询快照覆盖。
@@ -46,21 +42,6 @@ export function starMenuIconKey(starred) {
   return starred ? STAR_ICON_KEYS.on : STAR_ICON_KEYS.off
 }
 
-// 菜单快照 = 服务端集合 + 本地刚写过的状态。刷新请求可能在写入之前发出、之后返回，
-// 直接采信会把刚点的「收藏」当场盖回原文案；所以 ttl 窗口内以本地为准，超窗的写入
-// 视作过期（交给调用方从本地表里删掉），之后重新听服务端。
-export function overlayStarred(serverIds, localWrites, now, ttl) {
-  const starred = new Set()
-  for (const id of serverIds || []) starred.add(String(id))
-  const expired = []
-  for (const [id, write] of localWrites || []) {
-    if (!write || typeof write.at !== 'number' || now - write.at > ttl) { expired.push(id); continue }
-    if (write.starred) starred.add(id)
-    else starred.delete(id)
-  }
-  return { starred, expired }
-}
-
 // v3.6.2 #6：列表搜索/标题排序的「有效标题」= 列表项标题，缺时回落到侧栏
 // 权威标题缓存（预热补齐后即使面板还没刷新，搜索/排序也按真标题工作）。
 export function effectiveTitleOf(item, authoritativeTitles) {
@@ -69,40 +50,6 @@ export function effectiveTitleOf(item, authoritativeTitles) {
   const id = String(item.sessionId)
   const auth = authoritativeTitles && authoritativeTitles.get(id)
   return auth ? String(auth) : ''
-}
-
-// 拖拽迁移前置校验：同工作区拦截（workspacePath 相等即拒绝）。
-// 无 workspacePath 的会话（如侧栏 live 行尚未同步）放行，由 host 最终裁决。
-export function canDropOnWorkspace(item, target) {
-  if (!item || !target) return false
-  if (item.workspacePath && target.path === item.workspacePath) return false
-  return true
-}
-
-// 从 React fiber 链收集到的 node 数组识别会话行。knownSessions 是
-// host /archived-sessions/sessions 的权威表；live 行（还没同步到权威表）
-// 用启发式兜底：有 id、不是工作区分组（无 workspaceId）、且带标题/时间。
-export function sessionForNodes(nodes, knownSessions) {
-  for (const node of nodes || []) {
-    const id = node && node.id != null ? String(node.id) : ''
-    if (knownSessions.has(id)) return knownSessions.get(id)
-    // DSH 的行节点有 id；工作区分组用 workspaceId、从不用裸 id。
-    if (id && node.workspaceId == null && (node.title != null || node.updatedAt != null || node.blank != null)) {
-      return { sessionId: id, title: node.title || '', workspacePath: null }
-    }
-  }
-  return null
-}
-
-// 从 fiber node 数组识别可见的工作区标题行（可放置目标）。
-// 会话行的 fiber 链也会带出父工作区节点，调用方须先用 sessionForNodes 拦截。
-export function workspaceForNodes(nodes) {
-  for (const group of nodes || []) {
-    if (group && group.workspaceId != null && typeof group.cwd === 'string' && group.cwd) {
-      return { workspaceId: String(group.workspaceId), path: group.cwd, title: group.label || group.cwd }
-    }
-  }
-  return null
 }
 
 // 收藏过滤：返回已收藏子集。star 是用户标记，与 DSH 的活动/归档状态正交
@@ -190,47 +137,9 @@ export function toastDurationFor(text, kind) {
   return Math.min(TOAST_MAX_MS, Math.max(TOAST_MIN_MS, scaled))
 }
 
-// —— T2（3.7.0）：排队移动终局通知的文案与投递计划（纯函数，可 node --test）——
-// host 把每次后台终局（成功/放弃）落成通知经 sidebar-state 带出；client 用本地
-// 已见集合过滤后弹一次 toast，并 ack 已展示项。投递策略全部收敛在这里，
-// index.jsx 只做接线。
-
 export function pathTail(p) {
   const parts = String(p == null ? '' : p).split(/[\\/]+/).filter(Boolean)
   return parts.length ? parts[parts.length - 1] : ''
-}
-
-export function moveNoticeText(n) {
-  const id = shortId(n && n.sessionId)
-  if (n && n.kind === 'moved') {
-    const where = pathTail(n.targetPath)
-    return `排队中的移动已完成：${id}${where ? ` → 「${where}」` : ''}`
-  }
-  const reason = String((n && n.reason) || '').split('\n')[0].slice(0, 120)
-  return `排队中的移动多次失败已放弃：${id}${reason ? `（${reason}）` : ''}，可在 设置 → 会话管理 → 待移动队列 重新发起移动`
-}
-
-/**
- * 一次侧栏拉取里的通知投递计划。
- * @param raw      sidebar-state 的 moveNotices 数组（可能缺失/畸形——一律宽容）
- * @param seenIds  本浏览器已展示过的通知 id 集合（多 tab 即时去重）
- * @param max      单次最多展示几条真实通知，超出并入省略句
- * @returns {{ text: string|null, kind: 'ok'|'err', ackIds: string[] }}
- *          ackIds 只含**已展示**项——未展示的留在服务端，下一拍继续（TTL 兜底）。
- */
-export function noticeToastPlan(raw, seenIds, max = 2) {
-  const list = (Array.isArray(raw) ? raw : [])
-    .filter((n) => n && typeof n.id === 'string' && typeof n.sessionId === 'string' && (n.kind === 'moved' || n.kind === 'abandoned') && !seenIds.has(String(n.id)))
-    .sort((a, b) => (a.at || 0) - (b.at || 0))
-  if (!list.length) return { text: null, kind: 'ok', ackIds: [] }
-  const shown = list.slice(Math.max(0, list.length - Math.max(1, max)))
-  const parts = shown.map(moveNoticeText)
-  if (list.length > shown.length) parts.push(`另有 ${list.length - shown.length} 条排队移动的结果，见 设置 → 会话管理 → 待移动队列`)
-  return {
-    text: parts.join('；'),
-    kind: shown.some((n) => n.kind === 'abandoned') ? 'err' : 'ok',
-    ackIds: shown.map((n) => String(n.id)),
-  }
 }
 
 // issue #18 第 1 条：把「父会话不在当前列表」的子代理从顶层行里摘出来。
@@ -622,25 +531,6 @@ export function shouldHideEmptyGroup(aliveCount, containsCurrent) {
   return aliveCount === 0
 }
 
-// 拖拽自动滚动：光标进入滚动容器上/下感应带时每帧该滚多少（负=向上，正=向下，0=不动）。
-// 纯数学，DOM 侧只负责取 rect 与 scrollTop，测试见 tests/client-logic.test.js。
-// - 感应带 = min(edge, max(minZone, height*0.25))：长列表用固定的 edge，矮容器按比例
-//   收窄，但不小于 minZone（否则列表只有几行时整块都是感应带，根本放不准）；
-// - 感应带再夹到 `height/2 - 1` 以内，保证任何容器都留得住中间的死区
-//   （否则 40px 高的列表悬停在正中也会滚）；
-// - 步长按「深入感应带的比例」线性加速，maxStep 封顶；光标在容器外直接取满速。
-export function dragAutoScrollStep({ y, top, bottom, edge = 64, maxStep = 20, minZone = 24 } = {}) {
-  const nums = [y, top, bottom, edge, maxStep, minZone].map(Number)
-  if (!nums.every((n) => Number.isFinite(n))) return 0
-  const height = bottom - top
-  if (!(height > 0) || !(maxStep > 0)) return 0
-  const zone = Math.min(edge, Math.max(minZone, height * 0.25), Math.max(0, height / 2 - 1))
-  if (!(zone > 0)) return 0
-  if (y < top + zone) return -Math.ceil(maxStep * Math.min(1, (top + zone - y) / zone))
-  if (y > bottom - zone) return Math.ceil(maxStep * Math.min(1, (y - (bottom - zone)) / zone))
-  return 0
-}
-
 // 把「还能出现几行」落到展开按钮上：
 // - `more` 未知（拿不到数据层）→ 一律不动作。DOM 兜底在数学上不成立
 //   （窗口内/外的隐藏数口径不同），宁可不改也不写一个看起来合理却会算错的数；
@@ -672,4 +562,69 @@ export function overflowPlan(text, more) {
     more: remaining,
     changed: true,
   }
+}
+
+export async function readMenuStar(sessionId, post) {
+  if (typeof sessionId !== 'string' || !sessionId) return null
+  try {
+    const state = await post('/archived-sessions/menu-state', { sessionId })
+    return state?.sessionId === sessionId && typeof state.starred === 'boolean' ? state.starred : null
+  } catch { return null }
+}
+
+export function sidebarProjection(response) {
+  const ids = response?.visibleSessionIds
+  if (!Array.isArray(ids) || ids.some(id => typeof id !== 'string' || !id)) throw new Error('无法确认侧栏可见会话')
+  const visible = new Set(ids)
+  const titles = new Map(), lineage = new Map()
+  for (const id of visible) {
+    const title = response.titles?.[id], info = response.lineage?.[id]
+    if (typeof title === 'string') titles.set(id, title)
+    if (info && typeof info === 'object') lineage.set(id, {
+      ...info, parentSession: visible.has(info.parentSession) ? info.parentSession : null,
+    })
+  }
+  return { visible, titles, lineage, complete: response.directoryComplete === true }
+}
+
+export function pruneTree(nodes, visible) {
+  if (!Array.isArray(nodes)) return []
+  return nodes.filter(node => node && visible.has(node.sessionId)).map(node => ({
+    ...node, parentSession: visible.has(node.parentSession) ? node.parentSession : null,
+    children: pruneTree(node.children, visible),
+  }))
+}
+
+export function queueIdentity(item) {
+  if (item?.cancellable !== true || typeof item.sessionId !== 'string' || !item.sessionId ||
+      typeof item.requestId !== 'string' || !item.requestId) return null
+  return { sessionId: item.sessionId, requestId: item.requestId }
+}
+
+export async function cancelQueueItem(item, post) {
+  const identity = queueIdentity(item)
+  if (!identity) throw new Error('此请求不能取消')
+  const r = await post('/archived-sessions/pending-moves/cancel', identity)
+  if (r?.ok !== true || (r.removed !== 0 && r.removed !== 1)) throw new Error('未能确认请求是否已取消')
+  return r.removed === 1
+}
+
+export function syncChildBadge(row, id, count, open, toggle) {
+  let button = row.querySelector('[data-dsm-kids]')
+  if (!count) { button?.remove(); return }
+  if (!button) {
+    button = row.ownerDocument.createElement('button')
+    button.type = 'button'
+    button.dataset.dsmKids = ''
+    button.className = 'dsm-kids-badge'
+    button.addEventListener('click', event => {
+      event.stopPropagation(); event.preventDefault(); toggle(event.currentTarget)
+    })
+    row.appendChild(button)
+  }
+  const text = String(count), label = `${open ? '收起' : '展开'}该会话的 ${count} 个子代理`
+  if (button.dataset.dsmParentId !== id) button.dataset.dsmParentId = id
+  if (button.textContent !== text) button.textContent = text
+  if (button.getAttribute('aria-label') !== label) { button.setAttribute('aria-label', label); button.title = label }
+  if (button.getAttribute('aria-expanded') !== String(open)) button.setAttribute('aria-expanded', String(open))
 }

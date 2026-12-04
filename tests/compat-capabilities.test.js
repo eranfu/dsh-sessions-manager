@@ -6,25 +6,25 @@ const legacyWorkspace = () => ({
   archiveSession() {}, headers: new Map(), sessionPaths: new Map(), replaceHeaderIndex() {},
 })
 
-test('legacy JSONL shape keeps the verified destructive actions', () => {
+test('legacy JSONL shape supports purge but does not authorize moving a log', () => {
   const value = detectCapabilities({
     persistence: { readFrom() {}, locate() {} }, workspaceRegistry: legacyWorkspace(),
   })
   assert.equal(value.persistence, 'legacy')
   // 新规范键名
   assert.equal(value.actions.physicalPurge.available, true)
-  assert.equal(value.actions.relocateSession.available, true)
+  assert.equal(value.actions.relocateSession.available, false)
   assert.equal(value.actions.restoreIndexedSession.available, true)
   assert.equal(value.actions.softTrash.available, true)
   assert.equal(value.actions.readInspection.available, true)
   assert.equal(value.actions.archive.available, true)
   // 旧键名别名仍存在（client/路由过渡期兼容）
   assert.equal(value.actions.purge.available, true)
-  assert.equal(value.actions.move.available, true)
+  assert.equal(value.actions.move.available, false)
   assert.equal(value.actions.restoreTrash.available, true)
 })
 
-test('SessionHandle shape: root derivable enables purge/move, otherwise degrade with reason', () => {
+test('SessionHandle shape: guarded purge is independent of relocation', () => {
   // 无 root 实例字段：整体降级，理由说明「无法确认存储根目录」。
   const gated = detectCapabilities({ persistence: { open() {}, stat() {} }, workspaceRegistry: { archiveSession() {} } })
   assert.equal(gated.persistence, 'session-handle')
@@ -37,16 +37,15 @@ test('SessionHandle shape: root derivable enables purge/move, otherwise degrade 
   // restore 不再无条件宣称可用，但 stat 存在 → 可校验 → 可用
   assert.equal(gated.actions.restoreIndexedSession.available, true)
 
-  // root 可推导 + workspaceRegistry 内部结构在位：物理删除与移动恢复可用
-  // （2026-09-06 用户决策：沿用 legacy 半官方路线，守卫见 handle-era-paths.js）。
+  // A backend root and implementation-detail Maps are not a relocation API.
   const enabled = detectCapabilities({
     persistence: { open() {}, stat() {}, root: '/tmp/dsh-sessions' },
     workspaceRegistry: legacyWorkspace(),
   })
   assert.equal(enabled.actions.physicalPurge.available, true)
-  assert.equal(enabled.actions.relocateSession.available, true)
+  assert.equal(enabled.actions.relocateSession.available, false)
   assert.equal(enabled.actions.purge.available, true)
-  assert.equal(enabled.actions.move.available, true)
+  assert.equal(enabled.actions.move.available, false)
 
   // root 可推导但缺 workspaceRegistry 内部结构：移动降级、删除仍可用。
   const noRegistry = detectCapabilities({
@@ -55,7 +54,7 @@ test('SessionHandle shape: root derivable enables purge/move, otherwise degrade 
   })
   assert.equal(noRegistry.actions.physicalPurge.available, true)
   assert.equal(noRegistry.actions.relocateSession.available, false)
-  assert.match(noRegistry.actions.relocateSession.reason, /工作区注册表/)
+  assert.match(noRegistry.actions.relocateSession.reason, /原生会话移动接口/)
 })
 
 test('restoreIndexedSession is unavailable when existence cannot be verified', () => {

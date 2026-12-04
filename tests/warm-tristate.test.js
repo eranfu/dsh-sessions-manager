@@ -241,7 +241,7 @@ test('live-only sessions without any fingerprint never enter the warm queue', as
 
 // —— #7：回收站诚实标题 + 预热后补写 ——————————————————————————————————————
 
-test('delete stores an honest null title (no cwd/id faking) and later warm backfills it', async () => {
+test('delete stores an honest null title; sidebar polling must not warm trashed sessions', async () => {
   const reject = new Set(['d1'])
   const b = await boot({ ids: ['d1'], reject })
   try {
@@ -253,14 +253,15 @@ test('delete stores an honest null title (no cwd/id faking) and later warm backf
     assert.equal(b.projected.length, 1, 'the delete path itself must not project')
     let list = await b.call('/archived-sessions/trash/list', {})
     assert.equal(list.body.items[0].title, null, 'unknown title is stored as null, never as cwd or the raw id')
-    // 修好投影 + 换指纹重新武装 → sidebar-state（含回收站 id，走全量预热）补写。
     reject.clear()
     await b.touch('d1')
-    await b.call('/archived-sessions/sidebar-state', {})
-    await waitFor(() => b.projected.length >= 2)
-    await waitFor(async () => { const l = await b.call('/archived-sessions/trash/list', {}); return l.body.items[0] && l.body.items[0].title === 'T-d1' })
+    const sidebar = await b.call('/archived-sessions/sidebar-state', {})
+    assert.ok(!sidebar.body.visibleSessionIds.includes('d1'))
+    assert.equal(sidebar.body.warmPending, false)
+    await sleep(80)
+    assert.deepEqual(b.projected, ['d1'])
     list = await b.call('/archived-sessions/trash/list', {})
-    assert.equal(list.body.items[0].title, 'T-d1')
+    assert.equal(list.body.items[0].title, null)
   } finally { await cleanup(b) }
 })
 

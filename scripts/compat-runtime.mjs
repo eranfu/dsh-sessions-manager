@@ -199,12 +199,11 @@ try {
   check('inspectSession folds the whole log in chunks', summary.eventCount === N && batches.join(',') === '4,4,1', batches)
   check('inspectSession closes the handle exactly once', opens === 1 && closes === 1, { opens, closes })
 
-  // capabilities：真实后端带 root 实例字段 → 物理删除/移动恢复可用（2026-09-06
-  // 用户决策）；构造一个无 root 的实例验证降级理由仍然成立。
+  // A backend root is evidence for guarded purge, not authority to relocate.
   const caps = await import('../src/compat/capabilities.js')
   const matrix = caps.detectCapabilities({ persistence: sp, workspaceRegistry: { archiveSession() {}, headers: new Map(), sessionPaths: new Map(), replaceHeaderIndex() {} } })
   check('handle-era with backend root enables physicalPurge', matrix.actions.physicalPurge.available === true, matrix.actions.physicalPurge)
-  check('handle-era with backend root enables relocateSession', matrix.actions.relocateSession.available === true, matrix.actions.relocateSession)
+  check('handle-era refuses relocation without a host transaction', matrix.actions.relocateSession.available === false, matrix.actions.relocateSession)
   check('handle-era allows readInspection + restoreIndexedSession', matrix.actions.readInspection.available === true && matrix.actions.restoreIndexedSession.available === true)
   const degraded = caps.detectCapabilities({ persistence: { open: sp.open.bind(sp), stat: sp.stat.bind(sp) }, workspaceRegistry: { archiveSession() {} } })
   check('handle-era without root degrades purge/move with reason', degraded.actions.physicalPurge.available === false && /存储根目录/.test(degraded.actions.physicalPurge.reason), degraded.actions.physicalPurge.reason)
@@ -214,9 +213,7 @@ try {
   check('statSession reports absent sessions as null', ghost === null)
 
   // ---- handle-era destructive ops against the REAL backend -----------------
-  // 2026-09-06 用户决策：物理删除与跨工作区移动沿用 legacy 半官方路线
-  // （守卫式路径推导 + 受控 fs 操作）。本节在真实 alpha.1 构建上验证
-  // handle-era-paths / handle-era-ops 的端到端行为。
+  // Verify the guarded purge path independently of the unavailable move action.
   const mkBatch = (from, to) => Array.from({ length: to - from + 1 }, (_, i) => ({
     type: 'user/message',
     data: { id: `m-${from + i}`, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: `event-${from + i}` }] },
@@ -237,32 +234,6 @@ try {
   await opsMod.ensureNoActiveWriter(sp, header.id)
   check('ensureNoActiveWriter passes for a closed session', true)
 
-  // MOVE：官方 create+append 重放 → cwd 生效 + 事件逐条保留 + 旧目录清空。
-  const wsB = join(root, 'project-b')
-  await opsMod.moveSessionToCwd({ sp, sid: header.id, header: currentStat.header, canonical: wsB, events: batch, inheritedEventCount: 0 })
-  const movedStat = await sp.stat(header.id)
-  check('move: official stat carries the new cwd', !!movedStat && movedStat.header.cwd === wsB, movedStat && movedStat.header.cwd)
-  const reread = await adapter.readSession(header.id, 0)
-  check('move: events preserved byte-identically', reread.events.length === N && JSON.stringify(reread.events) === JSON.stringify(batch), reread.events.length)
-  const oldLoc = await pathsMod.locateSessionArtifacts(sp, { ...header, cwd: root })
-  const newLoc = await pathsMod.locateSessionArtifacts(sp, { ...header, cwd: wsB })
-  check('move: derivation follows the relocated log', oldLoc === null && !!newLoc)
-
-  // MOVE 拒绝活跃写者：保持写句柄打开时移动必须 409。
-  const busyId = `smoke-busy-${Date.now().toString(36)}`
-  const busyHeader = { ...header, id: busyId, createdAt: Date.now() }
-  const busyWriter = await sp.create(busyHeader)
-  await busyWriter.append(mkBatch(0, 2))
-  await busyWriter.flush()
-  let busyRefused = false
-  try {
-    await opsMod.moveSessionToCwd({ sp, sid: busyId, header: busyHeader, canonical: join(root, 'project-c'), events: [] })
-  } catch (e) {
-    busyRefused = e.status === 409 && e.code === 'DSM_SESSION_BUSY'
-  }
-  await busyWriter.close()
-  check('move refuses an actively-writing session with 409', busyRefused)
-
   // PURGE：整目录删除 → 官方 stat 复核消失 → 推导失效。
   const purgeHeader = (await sp.stat(header.id)).header
   await opsMod.purgeSessionArtifacts(sp, header.id, purgeHeader)
@@ -271,12 +242,10 @@ try {
   check('purge: derivation no longer resolves', await pathsMod.locateSessionArtifacts(sp, purgeHeader) === null)
 
   // PURGE 拒绝活跃写者（409），句柄关闭后重试成功。
-  const busyStat = await sp.stat(busyId)
   let purgeRefused = false
   const holdWriter = await sp.create({ ...header, id: `smoke-hold-${Date.now().toString(36)}`, createdAt: Date.now() })
   await holdWriter.append(mkBatch(0, 1))
   await holdWriter.flush()
-  // busyId 的写句柄已关闭；改为用 holdWriter 自身验证「写者未关闭 → 409」。
   try {
     await opsMod.purgeSessionArtifacts(sp, holdWriter.id, (await sp.stat(holdWriter.id)).header)
   } catch (e) {
@@ -285,8 +254,7 @@ try {
   check('purge refuses a session with an open writer handle', purgeRefused)
   await holdWriter.close()
   await opsMod.purgeSessionArtifacts(sp, holdWriter.id, (await sp.stat(holdWriter.id)).header)
-  check('purge succeeds after the writer closes', (await sp.stat(holdWriter.id)) === undefined && (await sp.stat(busyId)) !== undefined)
-  void busyStat
+  check('purge succeeds after the writer closes', (await sp.stat(holdWriter.id)) === undefined)
 
   // ---- ROUTE-level smoke: boot the FULL plugin and drive real web routes ---
   // 背景：v3.5.2 的「彻底删除」路由曾因引用未定义变量在 0.1.3 上稳定崩溃，
@@ -359,29 +327,10 @@ try {
       return { status, body: JSON.parse(text) }
     }
 
-    // MOVE 路由：真实后端上官方 create+append 重放跨工作区迁移。
-    const mvHeader = {
-      id: `route-mv-${Date.now().toString(36)}`,
-      cwd: root,
-      createdAt: Date.now(),
-      version: CURRENT_FORMAT_VERSION,
-      isSeeded: false,
-      delegationDepth: 0,
+    for (const suffix of ['move', 'move-many']) {
+      const res = await callRoute('/archived-sessions/' + suffix, { sessionId: header.id, sessionIds: [header.id], targetPath: join(root, 'absent') })
+      check('legacy-shaped registry refuses ' + suffix, res.status === 409 && res.body.code === 'DSM_CAPABILITY_UNAVAILABLE', res.body)
     }
-    const mvWrite = await sp.create(mvHeader)
-    await mvWrite.append(mkBatch(0, 2))
-    await mvWrite.flush()
-    await mvWrite.close()
-    const mvTarget = await (await import('node:fs/promises')).realpath(
-      await (async () => { const f = await import('node:fs/promises'); await f.mkdir(join(root, 'route-ws-b'), { recursive: true }); return join(root, 'route-ws-b') })(),
-    )
-    const mvRes = await callRoute('/archived-sessions/move', { sessionId: mvHeader.id, targetPath: mvTarget })
-    check('route /move: 200 + moved', mvRes.status === 200 && mvRes.body.moved === true, mvRes.body)
-    const mvStat = await sp.stat(mvHeader.id)
-    check('route /move: official stat carries the new cwd', !!mvStat && mvStat.header.cwd === mvTarget, mvStat && mvStat.header.cwd)
-    check('route /move: workspace registry redirected', sessionPaths.get(mvHeader.id) === mvTarget)
-    const mvReread = await adapter.readSession(mvHeader.id, 0)
-    check('route /move: events preserved byte-identically', mvReread.events.length === 3, mvReread.events.length)
 
     // PURGE 路由：预置真实回收站索引 → 走完整路由 → 官方 stat 复核消失。
     const purgeHeader = {
@@ -655,19 +604,13 @@ try {
                 && !(trashAfter.body.items || []).some((t) => t.sessionId === sidE),
               (trashAfter.body.items || []).map((t) => t.sessionId))
 
-            const moved = await callDom('/archived-sessions/move', { sessionId: sidA, targetPath: wsB })
-            check('route /move (real registry): session relocates to the target workspace',
-              moved.status === 200 && (moved.body.moved === true || moved.body.already === true), moved.body)
-            const movedStat = await sp.stat(sidA)
-            check('route /move (real registry): official stat carries the new cwd',
-              !!movedStat && movedStat.header.cwd === wsB, movedStat && movedStat.header.cwd)
-            // P3-B 自 stub 段并入：移动后事件逐字节保真 + registry 重定向。
-            const { createPersistenceAdapter } = await import('../src/compat/persistence.js')
-            const domAdapter = createPersistenceAdapter(c.sessionPersistence)
-            const movedReread = await domAdapter.readSession(sidA, 0)
-            check('route /move (real registry): events preserved byte-identically', movedReread.events.length === 3, movedReread.events.length)
-            check('route /move (real registry): registry sessionPaths redirected',
-              c.workspaceRegistry.sessionPaths.get(sidA) === wsB, c.workspaceRegistry.sessionPaths.get(sidA))
+            const before = await sp.stat(sidA)
+            for (const suffix of ['move', 'move-many']) {
+              const res = await callDom('/archived-sessions/' + suffix, { sessionId: sidA, sessionIds: [sidA], targetPath: wsB })
+              check('real registry refuses ' + suffix, res.status === 409 && res.body.code === 'DSM_CAPABILITY_UNAVAILABLE', res.body)
+            }
+            const after = await sp.stat(sidA)
+            check('refusal leaves cwd and revision unchanged', !!before && !!after && before.header.cwd === after.header.cwd && before.revision === after.revision)
           } catch (e) {
             smokeError = e
           } finally {
@@ -684,12 +627,7 @@ try {
   }
 
   // ---- LEGACY-generation migration smoke (optional --legacy-log <path>) ----
-  // 指向一个真实旧代会话日志（如 ~/.dsh/sessions/<project>/<id>/session.v3.jsonl.zstd），
-  // **拷贝**进临时 root（原件绝不触碰），验证三件事：
-  //   1) 旧代日志在当前后端上可被 list/stat/读取（官方 restore 迁移机制）；
-  //   2) moveSessionToCwd 能把它搬到新工作区（create 路径的 header 版本兼容）；
-  //   3) 移动后落盘的当前代 === 后端当前格式版本（真迁移，不是仅改名）。
-  // 0.1.7（v4）与 0.1.5（v3）之间的格式跳变靠这段钉死；不带参数则整段跳过。
+  // Read the supplied legacy fixture through the current backend; never relocate it.
   const legacyIdx = process.argv.indexOf('--legacy-log')
   if (legacyIdx >= 0 && process.argv[legacyIdx + 1]) {
     const legacyLogPath = resolve(process.argv[legacyIdx + 1])
@@ -732,16 +670,6 @@ try {
       Array.isArray(legacyRead.events) && legacyRead.events.length === (legacyStat && Number.isSafeInteger(legacyStat.eventCount) ? legacyStat.eventCount : legacyRead.events.length),
       { events: legacyRead.events.length, statEventCount: legacyStat && legacyStat.eventCount })
 
-    const legacyTarget = join(legacyRoot, 'legacy-moved-target')
-    await opsMod.moveSessionToCwd({ sp: spLegacy, sid: legacyId, header: legacyStat.header, canonical: legacyTarget, events: legacyRead.events, inheritedEventCount: legacyRead.inheritedEventCount })
-    const movedLegacyStat = await spLegacy.stat(legacyId)
-    check('legacy move: official stat carries the new cwd', !!movedLegacyStat && movedLegacyStat.header.cwd === legacyTarget, movedLegacyStat && movedLegacyStat.header.cwd)
-    const movedLegacyEvents = await legacyAdapter.readSession(legacyId, 0)
-    check('legacy move: events preserved byte-identically', JSON.stringify(movedLegacyEvents.events) === JSON.stringify(legacyRead.events), movedLegacyEvents.events.length)
-    const movedArtifacts = await pathsMod.locateSessionArtifacts(spLegacy, movedLegacyStat.header)
-    check('legacy move: latest on-disk generation equals the backend current format version',
-      !!movedArtifacts && pathsMod.generationVersionOf(movedArtifacts.generationFiles[0]) === CURRENT_FORMAT_VERSION,
-      { log: movedArtifacts && movedArtifacts.generationFiles[0], currentVersion: CURRENT_FORMAT_VERSION })
     await rm(legacyRoot, { recursive: true, force: true }).catch(() => {})
   }
 

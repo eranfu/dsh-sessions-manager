@@ -6,14 +6,15 @@
 // these. Reads/writes the durable workspace archive set
 // (workspaceRegistry + storageDomain), folds titles/dates/workspace tags from
 // session persistence, physically removes a session's log file on delete, and
-// relocates a conversation (session) between workspaces on move.
-import { mkdir, readFile, readdir, realpath, rename, rm, stat, unlink, writeFile } from 'node:fs/promises'
-import { basename, dirname, isAbsolute, join } from 'node:path'
+// refuses unsupported cross-workspace relocation.
+import { mkdir, readdir, rename, stat, unlink, writeFile } from 'node:fs/promises'
+import { basename, dirname, join } from 'node:path'
 import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { rewriteFrame0CwdInMemory, scanZstdFrames } from './zstd-frame.js'
 import { createSessionMarkdownBuilder } from './markdown.js'
 import { createStarIndex } from './star-index.js'
+import { workspaceAccount, sessionDirectory } from './workspace-directory.js'
+import { visibleSource } from './visible-source.js'
 import { createTagIndex } from './tag-index.js'
 import { createSavedFilters } from './saved-filters.js'
 import { createPendingMoveStore } from './pending-moves.js'
@@ -28,7 +29,7 @@ import { createActiveSessionTracker } from './active-session.js'
 import { createPersistenceAdapter } from './compat/persistence.js'
 import { detectCapabilities, requireCapability } from './compat/capabilities.js'
 import { pathOwnsSession } from './path-guard.js'
-import { purgeSessionArtifacts, moveSessionToCwd } from './handle-era-ops.js'
+import { purgeSessionArtifacts } from './handle-era-ops.js'
 import { classifyLineage, emptyScanCandidate, isEmptyEventTypes, subagentDescendantsOf, EMPTY_DECODE_LIMIT } from './lineage.js'
 import { cachedTitleOf, readCachedHints } from './projection-hints.js'
 
@@ -303,10 +304,54 @@ export function apply(ctx) {
     try { return !!(liveStore && typeof liveStore.get === 'function' && liveStore.get(id)) } catch (e) { return false }
   }
 
-  async function archivedState() {
-    const d = dom()
-    if (!d) throw new Error('workspace domain is not open')
-    return d.global.get()
+  function archivedState() {
+    // rc.5 exposes a durable getter and a serialized archive writer. An invalid
+    // native value is not an empty archive and must not select the legacy path.
+    const native = 'archivedSessionIds' in w
+    const ids = native ? w.archivedSessionIds : dom()?.global.get()?.archivedSessionIds
+    if (!Array.isArray(ids) || !ids.every(isSafeSessionId)) throw new Error('Archive directory unavailable')
+    return { archivedSessionIds: ids }
+  }
+
+  const source = visibleSource(() => ctx.get('visibleSessionDirectory'))
+  let previousArchive, previousKey
+  function visibilityKey() {
+    const ids = archivedState().archivedSessionIds
+    // Only immutable lists may use identity as evidence of equal contents.
+    if (ids === previousArchive && Object.isFrozen(ids)) return previousKey
+    previousArchive = ids
+    return (previousKey = JSON.stringify(ids))
+  }
+  function discardUnverified() {
+    knownParents.clear(); authorityTitleCache.clear(); metaCache.clear()
+    warmQueue.clear(); warmFail.clear(); refineQueue.clear(); emptyScanCache.clear()
+  }
+  function assertCurrent(key) {
+    // Reject only this stale operation: a newer frame may already have queued
+    // legitimate work, which an older completion must not clear.
+    if (typeof key === 'function') { key(); return }
+    if (source.current() || key !== visibilityKey()) throw Object.assign(new Error('Archive directory changed'), { status: 409 })
+  }
+  let knownParents = new Map()
+  async function directory(history = false) {
+    if (!history) {
+      try {
+        const provider = source.current()
+        if (provider) {
+          const { entries, confirm } = source.capture(provider)
+          const account = workspaceAccount(w), live = ctx.get('sessions')
+          confirm()
+          knownParents.clear()
+          return { entries, key: confirm, account, live, archived: new Set(), directoryComplete: true }
+        }
+      } catch (error) { discardUnverified(); throw error }
+    }
+    const key = visibilityKey(), archived = new Set(JSON.parse(key))
+    const account = workspaceAccount(w), live = ctx.get('sessions')
+    const snapshot = await sessionDirectory({ archived, account, persistence, live, history, knownParents })
+    if (!history) assertCurrent(key)
+    if (!history) knownParents = new Map(snapshot.entries.map(e => [e.id, e.header?.parentSession || null]))
+    return { ...snapshot, archived, account, live, key }
   }
 
   async function writeArchived(nextIds) {
@@ -333,22 +378,16 @@ export function apply(ctx) {
     return operation
   }
 
-  let wsByPath = {}
 
   // 把原始元数据渲染成列表项。缓存命中与解码两条路径共用，保证输出一致。
-  function buildItem(key, meta, usage, exposeUsage) {
-    const cwd = meta.cwd || null
-    const ws = cwd ? wsByPath[cwd] : undefined
+  function buildItem(key, meta, usage, exposeUsage, account) {
     const title = meta.title || null
     const display = title ? (String(title).length > MAX_TITLE ? String(title).slice(0, MAX_TITLE) + '…' : String(title)) : null
     const base = {
       sessionId: key,
       title: display,
       createdAt: meta.createdAt || null,
-      workspacePath: cwd,
-      workspaceTitle: (ws && ws.title) ? ws.title : null,
-      workspaceGone: !!(cwd && !ws),
-      hasWorkspace: !!cwd,
+      ...account.describe(key, meta.cwd),
     }
     // sizeBytes / updatedAt 只在需要的路由里带出（存储分析 / 自动归档 / 会话
     // 列表——3.7.0 起列表也要：分支组时间回退键读 updatedAt）。它们本就来自
@@ -405,7 +444,7 @@ export function apply(ctx) {
     return rec.nextAt > now ? rec.nextAt - now : 0
   }
 
-  function warmMarkFailure(id, stat, header) {
+  function warmMarkFailure(id, stat, header, scope) {
     const rec = warmFail.get(id) || { count: 0, fp: null, nextAt: 0 }
     rec.count += 1
     rec.fp = warmFpOf(stat) || rec.fp
@@ -416,6 +455,7 @@ export function apply(ctx) {
       ? 60 * 60 * 1000
       : Math.min(5 * 60 * 1000, 15 * 1000 * Math.pow(2, rec.count))
     rec.nextAt = Date.now() + backoff
+    rec.scope = scope
     warmFail.set(id, rec)
   }
 
@@ -443,7 +483,7 @@ export function apply(ctx) {
       // 到点的条目重新入队（enqueue 时会重新校验 blocked/fp）。
       const now = Date.now()
       for (const [id, rec] of warmFail) {
-        if (rec.nextAt <= now && !warmQueue.has(id)) warmQueue.set(id, { stat: rec.stat || null, header: rec.header || null })
+        if (rec.nextAt <= now && !warmQueue.has(id)) warmQueue.set(id, { scope: rec.scope, stat: rec.stat || null, header: rec.header || null })
       }
       if (warmQueue.size) scheduleWarm()
     }, soonest)
@@ -457,7 +497,7 @@ export function apply(ctx) {
     if (typeof warmKickTimer.unref === 'function') warmKickTimer.unref()
   }
 
-  function enqueueWarm(ids, statsById, entryById) {
+  function enqueueWarm(ids, statsById, entryById, scope) {
     if (!ids || !ids.length) return
     // 无投影 API 的 runtime：预热注定无果，不入队（占位行为退回「列表不带标题」
     // 的诚实形态，而不是让退避定时器永远转下去）。
@@ -477,7 +517,7 @@ export function apply(ctx) {
       if (rec) { rec.stat = stat || rec.stat; if (entry) rec.header = entry.header || rec.header }
       if (blockedMs > 0) continue
       warmQueue.set(key, {
-        stat,
+        scope, stat,
         header: (entry && entry.header) || null,
       })
     }
@@ -513,15 +553,20 @@ export function apply(ctx) {
         const batch = [...warmQueue.entries()].slice(0, WARM_CHUNK)
         for (const [id] of batch) warmQueue.delete(id)
         try {
-          const ids = batch.map(([id]) => id)
+          if (source.current()) { for (const [id] of batch) warmFail.delete(id); continue }
+          const scope = visibilityKey()
+          const admitted = batch.filter(([, desc]) => desc.scope === scope)
+          if (!admitted.length) { for (const [id] of batch) warmFail.delete(id); continue }
+          const ids = admitted.map(([id]) => id)
           const resultById = await projectTitlesStatus(ids)
           const decoded = new Map()
           const statsById = new Map()
-          for (const [id, desc] of batch) {
+          assertCurrent(scope)
+          for (const [id, desc] of admitted) {
             const r = resultById.get(id)
             if (!r || !r.resolved) {
               // 投影失败：绝不写缓存/持久索引（否则失败被固化为永久占位）。
-              warmMarkFailure(id, desc.stat, desc.header)
+              warmMarkFailure(id, desc.stat, desc.header, scope)
               continue
             }
             warmFail.delete(id)
@@ -564,10 +609,13 @@ export function apply(ctx) {
   // activity timestamp at all; auto-archive must then skip instead of guessing
   // (see autoArchiveSweep).
   // entries 可由调用方传入复用（列表构建里已经 sp.list() 过一次，避免重复列目录）。
-  async function collectUsage(preloadedEntries) {
+  async function collectUsage(preloadedEntries, scope) {
     const sizeById = new Map()
     const mtimeById = new Map()
     const statsById = new Map()
+    // The snapshot promises headers, not file locations, sizes or timestamps.
+    // An unmeasured size is not zero, and no per-id disk scan fills the gap.
+    if (typeof scope === 'function') { scope(); return { sizeById, mtimeById, statsById, hasActivityData: false } }
     let entries = null
     if (Array.isArray(preloadedEntries)) entries = preloadedEntries
     else { try { entries = await persistence.listEntries() } catch (e) { entries = [] } }
@@ -608,9 +656,15 @@ export function apply(ctx) {
   // Restore (unarchive) one session; throws on failure.
   async function restoreOne(sid) {
     requireSessionId(sid)
-    return mutateArchived((list) => list.includes(sid)
-      ? { next: list.filter((x) => x !== sid), value: { ok: true, restored: true } }
-      : { next: null, value: { ok: true, restored: false } })
+    return mutateArchived(async (list) => {
+      if (!list.includes(sid)) return { next: null, value: { ok: true, restored: false } }
+      if (typeof w.unarchiveSession === 'function') {
+        await w.unarchiveSession(sid)
+        return { next: null, value: { ok: true, restored: true } }
+      }
+      if ('archivedSessionIds' in w) throw new Error('Native unarchive unavailable')
+      return { next: list.filter(id => id !== sid), value: { ok: true, restored: true } }
+    })
   }
 
   // ---- Recycle bin (回收站) helpers ----------------------------------------
@@ -659,8 +713,7 @@ export function apply(ctx) {
   // 保存的筛选（schema v1，saved-filters.json）：filters 为不透明 JSON，host
   // 只限条数/名称/序列化体积，绝不解析其内容。
   const savedFilters = createSavedFilters()
-  // 待移动队列：会话被占用（DSH 打开中）时登记，等它释放后自动完成移动。
-  // 见 src/pending-moves.js 的模块注释（0.1.5 单写者锁没有公共释放 API）。
+  // Existing move journals are evidence, not work to run on startup or disposal.
   const pendingMoves = createPendingMoveStore()
   // T2：排队移动的后台终局（完成/放弃）落成持久通知，sidebar-state 带出、
   // client 弹出后 ack 清除。独立于队列文件（终局与队列项同生死，挂条目上观察不到）。
@@ -748,7 +801,7 @@ export function apply(ctx) {
       error.status = 404
       throw error
     }
-    const archived = await mutateArchived((list) => ({ next: null, value: list.includes(sid) })).catch(() => false)
+    const archived = await mutateArchived((list) => ({ next: null, value: list.includes(sid) }))
     // 删除时同步原生归档（issue #27）。
     //
     // 回收站会话的日志留在原工作区，DSH 的原生账本（sessionCount / 水位线 /
@@ -759,7 +812,7 @@ export function apply(ctx) {
     // `wasArchived` 仍然记录「删除前」的真实状态，恢复时按它对称处理
     // （见 restoreFromTrash 的 `entry.wasArchived === false` 分支）。
     if (!archived) {
-      try { await archiveOne(sid) } catch (e) { /* 原生归档失败不阻塞删除：DOM shim 仍兜底 */ }
+      await archiveOne(sid)
     }
     await mutateTrash((store) => {
       const entry = {
@@ -916,11 +969,7 @@ export function apply(ctx) {
       }
       verified = true
     }
-    let workspaceGone = false
-    const cwd = (header && header.cwd) || (entry && entry.cwd) || null
-    if (cwd) {
-      try { workspaceGone = !w.list().some((ent) => ent.path === cwd) } catch (e) { workspaceGone = false }
-    }
+    const { workspaceGone } = workspaceAccount(w).describe(sid, header?.cwd || entry?.cwd)
     return { ok: true, workspaceGone, verified, repairedPath }
   }
 
@@ -1096,13 +1145,9 @@ export function apply(ctx) {
         }
       }
       try { for (const ent of w.list()) { if (ent.sessionIds.includes(sid)) { try { await ent.detachSession(sid) } catch (e) {} } } } catch (e) {}
-      try { if (w.sessionPaths && w.sessionPaths.delete) w.sessionPaths.delete(sid) } catch (e) {}
-      try { if (w.headers && w.headers.delete) w.headers.delete(sid) } catch (e) {}
+      // detachSession owns durable workspace membership. Rebuilding a global
+      // index from this reader could overwrite unrelated host accounting.
       await restoreOne(sid)
-      // Rebuild from the post-unlink disk baseline before reporting success.
-      // Merely deleting the two Maps above does not notify/rebuild Workspace
-      // entities, leaving the client with an orphaned “未分组” snapshot.
-      try { await reindexRegistry() } catch (e) { /* tombstone still prevents resurrection */ }
       store.items = store.items.filter((t) => String(t.sessionId) !== sid)
       purged = true
     })
@@ -1141,411 +1186,6 @@ export function apply(ctx) {
     let count = 0
     for (const sid of ids) { try { await purgeFromTrash(sid); count++ } catch (e) {} }
     return count
-  }
-
-  // ---- "move conversation between workspaces" helper -----------------------
-  // DSH binds a conversation to the workspace whose canonical directory path
-  // equals the session's stored cwd. Moving it therefore means: (1) adopt the
-  // target path as a workspace (create if needed), (2) durably relocate the
-  // session's log so its header carries the new cwd, and (3) reassign the
-  // workspace membership (detach everywhere, attach to target). The log
-  // relocation goes through the persistence service's own encoder (handles the
-  // zstd artifact encoding) with a backup + rollback so a failure never leaves
-  // the session half-moved.
-
-  async function moveTargetWorkspace(rawPath) {
-    if (typeof rawPath !== 'string' || !rawPath.trim()) throw new Error('缺少目标工作区路径')
-    let p = String(rawPath).trim()
-    if (p.startsWith('~/')) p = join(homedir(), p.slice(2))
-    if (!isAbsolute(p)) p = join(homedir(), p)
-    let canonical = null
-    try { canonical = await realpath(p) } catch (e) { canonical = null }
-    if (canonical === null) {
-      await mkdir(p, { recursive: true })
-      canonical = await realpath(p)
-    }
-    return { canonical, entity: await w.create(canonical, basename(canonical) || 'workspace') }
-  }
-
-  async function moveOne(sid, targetPath) {
-    requireCapability(capabilities, 'move')
-    // Only block the *active* conversation. ctx.sessions keeps instantiated
-    // sessions alive after you switch away, so the old check (sessions.get(sid))
-    // wrongly rejected every opened session — you could never move one you'd
-    // merely looked at. When the host exposes no active-session accessor we
-    // can't prove activeness, so we allow the move; the relocation below is
-    // crash-safe (backup + rollback) and re-syncs the live object.
-    const activeIds = getActiveSessionIds(ctx, activeTracker)
-    const activeId = activeIds.values().next().value != null ? activeIds.values().next().value : null
-    if (activeIds.has(String(sid)) || (activeId != null && String(activeId) === String(sid))) {
-      const error = new Error('会话正被 DSH 打开，暂时无法移动；请重启 DSH 后再试。')
-      error.status = 409
-      error.code = 'DSM_SESSION_BUSY'
-      throw error
-    }
-    const r = await persistence.readSession(sid, 0)
-    if (!r || !r.meta) throw new Error('无法读取该会话的日志')
-    const meta = r.meta
-    const events = r.events
-    const oldCwd = meta.cwd || null
-
-    const { canonical, entity: target } = await moveTargetWorkspace(targetPath)
-
-    if (oldCwd) {
-      let oldCanon = null
-      try { oldCanon = await realpath(oldCwd) } catch (e) { oldCanon = null }
-      if (oldCanon === canonical) {
-        return { ok: true, already: true, workspaceId: target.id, workspaceTitle: target.title }
-      }
-    }
-
-    const newHeader = Object.assign({}, meta, { cwd: canonical })
-
-  // 移动过程的非致命提示（如源目录仍有旧代日志未能清理），随成功结果一并
-  // 回报给客户端展示。
-  const moveNotes = []
-
-    // 1) Decide relocation strategy. `sessionPersistence.create()` rejects
-    // ("already exists in this backend") for ANY session the host has
-    // instantiated into its in-memory `states` — and DSH instantiates *every*
-    // session it can find on disk at startup, including ARCHIVED ones. So a
-    // supposedly "closed" archived session is NOT safe for the create()+append()
-    // path; create() will throw. The only universally safe move is to physically
-    // relocate the on-disk log (rewriting frame0's cwd) and redirect the live
-    // object + persistence state. We still attempt create()+append() as the
-    // fast path for genuinely-virgin session ids, but on an already-exists
-    // collision we fall back to the relocate path. That covers live, archived,
-    // and restored sessions alike.
-    const live = ctx.get('sessions')
-    const liveObj = live && live.get && live.get(sid)
-    const isOpen = !!liveObj
-
-    const ALREADY_EXISTS_RE = /already exists in this backend/i
-
-    // Physically relocate a session's on-disk log to `newHeader`'s cwd,
-    // rewriting frame0's cwd so sp.list()/reindex attribute it correctly.
-    // Returns true if a relocation actually happened.
-    const relocateLog = async (header, newHeaderObj) => {
-      const oldPath = locatePath(header)
-      const newPath = locatePath(newHeaderObj)
-      if (!oldPath || !newPath || oldPath === newPath) return false
-      const backupPath = `${oldPath}.move-backup-${Date.now()}`
-      const stagedPath = `${newPath}.move-stage-${process.pid}-${Date.now()}`
-      let destinationInstalled = false
-      try {
-        // Ensure the destination project directory exists (rename does not
-        // create it). Without this, the rename silently no-ops on ENOENT and
-        // the log stays put while workspace.json is wrongly updated.
-        await mkdir(dirname(newPath), { recursive: true })
-        try {
-          await stat(newPath)
-          throw new Error('移动失败：目标位置已存在同名会话日志')
-        } catch (e) {
-          if (e && e.code !== 'ENOENT') throw e
-        }
-        await rename(oldPath, backupPath) // keep the original byte-identical until verification succeeds
-        const original = await readFile(backupPath)
-        const originalFrames = scanZstdFrames(original).frames
-        if (originalFrames.length === 0) throw new Error('移动前校验失败：会话日志没有完整 zstd 帧')
-        const rewritten = rewriteFrame0CwdInMemory(original, canonical)
-        const rewrittenFrames = scanZstdFrames(rewritten).frames
-        if (rewrittenFrames.length !== originalFrames.length) throw new Error('移动后校验失败：会话日志帧数发生变化')
-        const originalTail = original.subarray(originalFrames[0].end)
-        const rewrittenTail = rewritten.subarray(rewrittenFrames[0].end)
-        if (!originalTail.equals(rewrittenTail)) throw new Error('移动后校验失败：会话事件内容发生变化')
-        await writeFile(stagedPath, rewritten, { mode: 0o600 })
-        await rename(stagedPath, newPath)
-        destinationInstalled = true
-        await unlink(backupPath)
-        const keptInSource = await cleanupMovedSourceDir(dirname(oldPath))
-        if (keptInSource.length > 0) moveNotes.push(`源目录未能清理干净（残留 ${keptInSource.join('、')}），若后续移动报“duplicate”请手动清空该目录。`)
-      } catch (e) {
-        try { await unlink(stagedPath) } catch (_) {}
-        if (destinationInstalled) { try { await unlink(newPath) } catch (_) {} }
-        try { await rename(backupPath, oldPath) } catch (_) {}
-        if (e && e.code !== 'ENOENT') throw e
-        return false
-      }
-      return true
-    }
-
-    const locatePath = (header) => {
-      let fn = null
-      try { if (typeof sp.locate === 'function') fn = sp.locate.bind(sp) } catch (e) {}
-      if (!fn && sp.backend && typeof sp.backend.locate === 'function') fn = sp.backend.locate.bind(sp.backend)
-      if (!fn) return null
-      try {
-        const loc = fn(header)
-        if (loc && typeof loc.path === 'string') return loc.path
-        if (typeof loc === 'string') return loc
-      } catch (e) {}
-      return null
-    }
-
-    // 移动成功后的源目录收尾（legacy 路径）：**整体移除**。目标侧已写入校验通过的
-    // 权威日志，源目录只要还留着任何一代日志（legacy 旧代 session.jsonl.zstd 或
-    // session.vN.jsonl.zstd），就会让同 id 出现在两个项目目录，后端 list/create
-    // 立刻报 duplicate。返回未能清理时的残留文件名（供如实回报）。
-    const cleanupMovedSourceDir = async (dir) => {
-      let entries = null
-      try { entries = await readdir(dir) } catch (e) { return [] }
-      try { await rm(dir, { recursive: true, force: true }) } catch (e) { return entries }
-      return []
-    }
-
-    // Rewriting frame0's cwd now lives in src/zstd-frame.js so it can be
-    // regression-tested directly. See that module for why frame boundaries are
-    // validated by decompression and why a non-session frame0 is rejected
-    // instead of rewritten.
-
-    if (persistence.kind === 'session-handle') {
-      // 读事件之后的双 revision 校验：两次采样之间 revision 仍在变，说明日志
-      // 还在被写入，中止而不是复制出分叉副本（读取期间的写入由 ops 内的
-      // rename-aside + 官方写所有权探测兜底）。
-      const stat1 = await persistence.statSession(sid)
-      if (stat1 && stat1.revision) {
-        const stat2 = await persistence.statSession(sid)
-        if (stat2 && stat2.revision !== stat1.revision) {
-          throw new Error('该会话在移动准备期间发生了变化，请稍后重试。')
-        }
-      }
-      try {
-        const movedHandle = await moveSessionToCwd({ sp, sid, header: meta, canonical, events, inheritedEventCount: r.inheritedEventCount })
-        if (movedHandle && Array.isArray(movedHandle.reclaimedSiblings) && movedHandle.reclaimedSiblings.length > 0) {
-          moveNotes.push(`已顺带回收 ${movedHandle.reclaimedSiblings.length} 处被取代的旧代日志副本（历史移动残留），避免同一会话在多目录重复。`)
-        }
-        if (movedHandle && movedHandle.sourceCleanup && movedHandle.sourceCleanup.cleaned === false) {
-          moveNotes.push(`源目录未能清理干净（残留 ${movedHandle.sourceCleanup.leftover.join('、')}），若后续移动报“duplicate”请手动清空该目录。`)
-        }
-      } catch (e) {
-        if (e && e.status) throw e
-        throw new Error('移动会话日志失败：' + String((e && e.message) || e))
-      }
-    } else if (isOpen) {
-      // Live session: relocate the on-disk log (rewriting frame0's cwd to the
-      // new path) and redirect the live object + persistence state. We must
-      // rewrite frame0, not just rename: sp.list() reads frame0's cwd from
-      // disk, and WorkspaceEntity.sessionIds filters by that exact cwd. A bare
-      // rename would leave frame0 pointing at the old workspace, so reindex /
-      // restart would keep attributing the session to the wrong workspace.
-      if (!await relocateLog(meta, newHeader)) throw new Error('移动失败：无法确认会话日志已迁移到目标工作区')
-      // Redirect the persistence state's cwd so future appends land in newPath.
-      try {
-        const st = sp.states && sp.states.get && sp.states.get(sid)
-        if (st && st.meta) st.meta = Object.assign({}, st.meta, { cwd: canonical })
-      } catch (e) { /* best-effort */ }
-    } else {
-      // Closed session: try the fast create()+append() path first. But DSH
-      // instantiates *all* on-disk sessions (including archived ones) into its
-      // in-memory states at startup, so create() usually throws
-      // "already exists in this backend". On that collision we fall back to a
-      // physical relocate of the existing log (rewriting frame0's cwd), which
-      // is safe and needs no create().
-      let oldPath = null
-      try {
-        const loc = locatePath(meta)
-        if (loc && typeof loc === 'string') oldPath = loc
-        else if (loc && loc.path) oldPath = loc.path
-      } catch (e) { oldPath = null }
-
-      if (typeof sp.create !== 'function' || typeof sp.append !== 'function') {
-        // No create primitive: must relocate the existing log directly.
-        if (!await relocateLog(meta, newHeader)) throw new Error('移动失败：无法确认会话日志已迁移到目标工作区')
-      } else {
-        const backupPath = oldPath ? `${oldPath}.move-backup-${Date.now()}` : null
-        if (backupPath) { try { await rename(oldPath, backupPath) } catch (e) { if (e && e.code !== 'ENOENT') throw new Error('移动失败：无法备份旧的会话日志') } }
-        const restore = async () => { if (backupPath) { try { await rename(backupPath, oldPath) } catch (_) {} } }
-        try {
-          await sp.create(newHeader)
-          await sp.append(sid, events)
-          const check = await persistence.readSession(sid, 0)
-          if (!check || !check.meta || check.meta.cwd !== canonical) {
-            throw new Error('移动后校验失败：会话工作目录未正确更新')
-          }
-          if (backupPath) { try { await unlink(backupPath) } catch (e) {} }
-          if (oldPath) {
-            const keptInSource = await cleanupMovedSourceDir(dirname(oldPath))
-            if (keptInSource.length > 0) moveNotes.push(`源目录未能清理干净（残留 ${keptInSource.join('、')}），若后续移动报“duplicate”请手动清空该目录。`)
-          }
-        } catch (e) {
-          if (ALREADY_EXISTS_RE.test(String((e && e.message) || e))) {
-            // Collision: the session is already materialized in states (archived
-            // or previously opened). Fall back to physically relocating the log.
-            await restore()
-            if (!await relocateLog(meta, newHeader)) throw new Error('移动失败：无法确认会话日志已迁移到目标工作区')
-          } else {
-            await restore()
-            throw new Error('移动会话日志失败：' + String((e && e.message) || e))
-          }
-        }
-      }
-    }
-
-    // Keep the live (in-memory) session object consistent with the relocated
-    // log so the host doesn't keep appending to the old path. This MUST happen
-    // before attachSession(): WorkspaceEntity.attachSession() validates the
-    // session by reading live.header first, and if it still carries the old cwd
-    // the realpath check will fail on the old (now missing) directory.
-    try {
-      if (liveObj) {
-        if ('header' in liveObj) liveObj.header = newHeader
-        if ('cwd' in liveObj) liveObj.cwd = canonical
-        if ('meta' in liveObj) liveObj.meta = newHeader
-      }
-    } catch (e) { /* best-effort */ }
-
-    // 2) Reassign workspace membership (durable records + in-memory index).
-    for (const ent of w.list()) {
-      try { await ent.detachSession(sid) } catch (e) { /* ignore */ }
-    }
-    if (w.headers && typeof w.headers.set === 'function') w.headers.set(sid, newHeader)
-    if (w.sessionPaths && typeof w.sessionPaths.set === 'function') w.sessionPaths.set(sid, canonical)
-    await target.attachSession(sid)
-
-    // Verify the membership actually landed on the target workspace. DSH's
-    // WorkspaceEntity.attachSession persists asynchronously; if it silently
-    // no-ops (e.g. the session's durable cwd still points elsewhere) the UI
-    // would show "moved" while the sidebar keeps the old grouping. Fail loud
-    // instead of returning a fake success.
-    const verified = (() => {
-      try { return target.sessionIds.includes(sid) } catch (e) { return false }
-    })()
-    if (!verified) {
-      throw new Error('移动后校验失败：会话未出现在目标工作区，请重试或重启 DSH。')
-    }
-
-    return {
-      ok: true,
-      moved: true,
-      workspaceId: target.id,
-      workspaceTitle: target.title,
-      workspacePath: canonical,
-      ...(moveNotes.length > 0 ? { notes: moveNotes } : {}),
-    }
-  }
-
-  // ---- 待移动队列（活跃 / 被占用的会话）-----------------------------------
-  // 0.1.5 的单写者锁由持有写句柄的进程掌控，插件既拿不到句柄也没有释放它的公共
-  // API；在占用期硬搬目录会让在写者继续写旧 inode 并在旧路径重建空壳。因此占用时
-  // 只登记排队，等宿主释放（session/disposed）或下次插件
-  // 启动时（会话尚未被打开）自动完成。
-  const QUEUE_NOTE = '已排队：该会话正被 DSH 打开（写所有权只在 DSH 退出时释放）。重启 DSH 时会自动完成，请先别打开它。'
-
-  function isBusyError(e) {
-    if (!e) return false
-    if (e.code === 'DSM_SESSION_BUSY') return true
-    const text = String((e && e.message) || e)
-    return /正被 DSH 打开|already owned/i.test(text)
-  }
-
-  // 移动入口：占用 → 排队；其它错误照旧抛出。返回成功结果或排队结果。
-  async function moveOrQueue(sid, targetPath) {
-    try {
-      return await moveOne(sid, targetPath)
-    } catch (e) {
-      if (!isBusyError(e)) throw e
-      await pendingMoves.queue(sid, targetPath)
-      return { ok: true, moved: false, queued: true, notes: [QUEUE_NOTE] }
-    }
-  }
-
-  // 启动后的「学步期」：这段时间内 moveOne 的非占用类失败只当环境未就绪，不计入
-  // 「多次失败即放弃」的计数（否则 boot 竞态会把用户的排队项白白丢掉）。
-  const BOOT_WARMUP_MS = 30000
-  const bootedAt = Date.now()
-
-  let queueRunning = false
-  async function runPendingMoves(reason) {
-    if (queueRunning) return { ran: false, moved: 0, kept: 0 }
-    queueRunning = true
-    let moved = 0
-    const notes = []
-    try {
-      const items = await pendingMoves.list()
-      for (const item of items) {
-        try {
-          await moveOne(item.sessionId, item.targetPath)
-          await pendingMoves.remove([item.sessionId])
-          metaCache.invalidate(item.sessionId)
-          moved++
-          notes.push(`排队中的移动已完成：${String(item.sessionId).slice(0, 18)}…`)
-          // T2：通知落盘失败不吞掉移动结果本身（队列项已删，回滚代价不值——
-          // 保留 console.warn 作最后兜底，这是刻意接受的静默缺口）。
-          try { await moveNotices.append({ kind: 'moved', sessionId: item.sessionId, targetPath: item.targetPath, at: Date.now() }) } catch (e) { /* best-effort */ }
-        } catch (e) {
-          if (isBusyError(e)) continue // 仍被占用：留在队列里，等下一次触发
-          if (Date.now() - bootedAt < BOOT_WARMUP_MS) continue // boot 期未就绪：不记失败
-          const bumped = await pendingMoves.bumpAttempts(item.sessionId)
-          if (bumped && bumped.dropped) {
-            notes.push(`排队中的移动多次失败已放弃：${String(item.sessionId).slice(0, 18)}…（${String((e && e.message) || e)}）`)
-            try { await moveNotices.append({ kind: 'abandoned', sessionId: item.sessionId, targetPath: item.targetPath, at: Date.now(), attempts: bumped.attempts, reason: String((e && e.message) || e).split('\n')[0] }) } catch (err) { /* best-effort */ }
-          }
-        }
-      }
-      if (moved > 0) { try { await reindexRegistry() } catch (e) { /* best-effort */ } }
-    } finally {
-      queueRunning = false
-    }
-    if (notes.length > 0) {
-      try { for (const n of notes) console.warn('[dsh-sessions-manager] ' + n) } catch (e) { /* ignore */ }
-    }
-    void reason
-    return { ran: true, moved, kept: (await pendingMoves.list()).length }
-  }
-
-  // 排队项的补跑时机。**关键前提**：0.1.5 的单写者所有权一经 open 就持有到**进程退出**
-  // 为止——官方没有任何「关闭会话 / 释放所有权」的公开入口（`dsh-commands` 只有
-  // compact/feedback/goal；宿主无 unloadSession/closeSession/evict），而浏览器一连上就会
-  // 自动打开/新建会话，一旦被打开就再也搬不动。所以唯一可靠窗口是**宿主刚起来、浏览器
-  // 还没连上**的那一两秒 ⇒ 启动后立刻试，并在前 30s 内密集重试；之后每 120s 兜底；
-  // 会话真被释放（session/disposed）时 500ms 后再试一次。
-  const queueEffect = typeof ctx.effect === 'function' ? ctx.effect.bind(ctx) : ((fn) => { fn() })
-  if (typeof ctx.on === 'function') {
-    queueEffect(() => ctx.on('session/disposed', (session) => {
-      const id = session && session.id != null ? String(session.id) : null
-      if (!id) return
-      pendingMoves.has(id).then((queued) => {
-        if (!queued) return
-        const t = setTimeout(() => { runPendingMoves('session-disposed').catch(() => {}) }, 500)
-        if (t && typeof t.unref === 'function') t.unref()
-      }).catch(() => {})
-    }))
-  }
-  queueEffect(() => {
-    // 每个启动补跑定时器都要 unref：宿主自己不会闲下来无所谓，但测试里未 unref 的
-    // 30s 定时器会让 node:test 多等 30s 才退出（整套测试被无谓拖长，实测见报告）。
-    const timers = [0, 1000, 3000, 6000, 12000, 30000].map((ms) => {
-      const t = setTimeout(() => {
-        runPendingMoves(ms === 0 ? 'startup' : `startup+${ms}`).catch(() => {})
-      }, ms)
-      if (t && typeof t.unref === 'function') t.unref()
-      return t
-    })
-    // 轻量周期重试：只在队列非空时干活（队列空 = 一次本地 JSON 读取）。
-    const tickTimer = setInterval(() => {
-      pendingMoves.list().then((items) => { if (items.length > 0) return runPendingMoves('tick') }).catch(() => {})
-    }, 120000)
-    if (tickTimer && typeof tickTimer.unref === 'function') tickTimer.unref()
-    return () => { for (const t of timers) clearTimeout(t); clearInterval(tickTimer) }
-  })
-
-  // Force the host's WorkspaceRegistry to rebuild its in-memory sessionPath
-  // index from the durable persistence headers. DSH's WorkspaceEntity.sessionIds
-  // is a *getter* that filters record.sessionIds by `host.sessionPath(id) ===
-  // record.path`; that sessionPath Map is only repopulated at startup (bootstrap
-  // + indexHeaders). So even after a successful move writes the durable cwd,
-  // the running process keeps attributing the session to its OLD workspace until
-  // a restart — unless we reindex here. Calling this right after move makes the
-  // sidebar reflect the new grouping with NO restart required.
-  async function reindexRegistry() {
-    const reg = w
-    if (!reg || typeof reg.replaceHeaderIndex !== 'function') return false
-    let entries = null
-    try { entries = await persistence.listEntries() } catch (e) { entries = null }
-    if (!entries || !Array.isArray(entries)) return false
-    await reg.replaceHeaderIndex(entries.map((entry) => entry.header))
-    if (typeof reg.rebuildEntities === 'function') reg.rebuildEntities()
-    return true
   }
 
   async function listWorkspaces() {
@@ -1627,17 +1267,10 @@ export function apply(ctx) {
   //   3. 缓存未命中的会话**绝不在请求路径上同步投影**（issue #8：runtime 的
   //      readTitleSnapshots 每条都是整本解码）——入队后台预热，先以占位元数据返回
   async function allSessionItemsDetailed(opts = {}) {
-    let entries = []
-    let headersOk = false
-    try {
-      entries = await persistence.listEntries()
-      headersOk = Array.isArray(entries)
-      if (!headersOk) entries = []
-    } catch (e) { entries = [] }
-    const entryById = new Map(entries.map((entry) => [entry.id, entry]))
-    let live = ctx.get('sessions')
-    const ids = entries.map((entry) => entry.id)
-    if (live) { try { live.list().forEach((s) => { const sid = String(s.id); if (!ids.includes(sid)) ids.push(sid) }) } catch (e) { /* ignore */ } }
+    const history = opts.includeArchived === true || opts.onlyArchived === true
+    const { entries, directoryComplete, account, live, key, archived: currentArchived } = await directory(history)
+    const entryById = new Map(entries.map(e => [e.id, e]))
+    const ids = [...entryById.keys()]
     // Exclude sessions already moved to the recycle bin (软删除): they live in
     // 回收站, not in 会话管理, so the panel won't re-list them after a delete.
     // purged tombstone 只对「当前不存在的 id」继续隐藏：若同 id 会话后来重新
@@ -1652,11 +1285,22 @@ export function apply(ctx) {
       ])
     } catch (e) {}
     const visibleIds = ids.filter((id) => !hiddenIds.has(id))
-    wsByPath = {}
-    try { for (const ent of w.list()) wsByPath[ent.path] = ent } catch (e) { wsByPath = {} }
-    const currentArchived = new Set((await archivedState().catch(() => ({ archivedSessionIds: [] }))).archivedSessionIds || [])
-    const usage = await collectUsage(entries)
+    if (history) {
+      const usage = await collectUsage(entries, key)
+      const items = visibleIds.filter(id => !opts.onlyArchived || currentArchived.has(id)).map(id => {
+        const h = entryById.get(id)?.header
+        const title = projectionTitleOf(live, id) || cachedTitleOfHeader(h) || null
+        return { ...buildItem(id, { ...h, title }, usage, !!opts.usage, account), archived: currentArchived.has(id) }
+      })
+      const { starredSessionIds } = await stars.read(), starred = new Set(starredSessionIds)
+      const tagStore = await tags.read()
+      for (const item of items) { item.starred = starred.has(item.sessionId); item.tags = tagStore.assignments[item.sessionId] || [] }
+      return { items, usage, directoryComplete }
+    }
+    await retireHidden(key, new Set(visibleIds))
+    const usage = await collectUsage(entries, key)
     // 先按指纹把「缓存命中」与「需要补齐」分开。
+    assertCurrent(key)
     const statsById = new Map(visibleIds.map((id) => [
       id,
       (usage.statsById && usage.statsById.get(id)) || { mtimeMs: usage.mtimeById.get(id), size: usage.sizeById.get(id) },
@@ -1692,6 +1336,7 @@ export function apply(ctx) {
     // 移动会话而陈旧（sz 指纹对 cwd 无感知），标题才是索引的产出物。
     const persisted = await hydrateFromPersist(unresolved, statsById)
     for (const [id, meta] of persisted) {
+      assertCurrent(key)
       const entry = entryById.get(id)
       const header = entry && entry.header ? entry.header : null
       metaCache.set(id, statsById.get(id), {
@@ -1702,7 +1347,8 @@ export function apply(ctx) {
     }
     const stillMissing = unresolved.filter((id) => !persisted.has(id))
     // issue #8：仍然缺的才进后台预热（分批 + 让步），请求路径零投影、零日志解码。
-    if (stillMissing.length) enqueueWarm(stillMissing, statsById, entryById)
+    assertCurrent(key)
+    if (stillMissing.length) enqueueWarm(stillMissing, statsById, entryById, key)
     const items = []
     for (const id of visibleIds) {
       // metaCache 优先：persisted 命中已带 header 权威 cwd/createdAt 回填进
@@ -1719,19 +1365,8 @@ export function apply(ctx) {
           if (header.createdAt != null) meta.createdAt = header.createdAt
         }
       }
-      const it = buildItem(id, meta, usage, !!(opts && opts.usage))
+      const it = buildItem(id, meta, usage, !!opts.usage, account)
       items.push({ ...it, archived: currentArchived.has(it.sessionId) })
-    }
-    if (opts && opts.onlyArchived) {
-      // /archived-sessions/list 的语义：只返回归档集里仍然存在的会话，
-      // 且不带 archived 布尔注记（旧路由的输出形状）。
-      const archivedItems = []
-      for (const it of items) {
-        if (!it.archived) continue
-        const { archived: _drop, ...rest } = it
-        archivedItems.push(rest)
-      }
-      return { items: archivedItems, usage }
     }
     // Annotate stars & tags; GC only when we have a trustworthy id baseline, so a
     // failing sp.list() can never wipe the whole index.
@@ -1753,9 +1388,9 @@ export function apply(ctx) {
       it.starred = starredSet.has(String(it.sessionId))
       it.tags = tagIdsBySession.get(String(it.sessionId)) || []
     }
-    if (headersOk) await gcStars(ids)
-    if (headersOk) await gcTags(ids)
-    return { items, usage }
+    if (directoryComplete && typeof key !== 'function') { await gcStars(ids); await gcTags(ids) }
+    assertCurrent(key)
+    return { items, usage, directoryComplete, key }
   }
 
   async function allSessionItems(opts = {}) {
@@ -1767,10 +1402,11 @@ export function apply(ctx) {
   // Read-only rollup: per-workspace totals plus the largest sessions. The
   // aggregation itself is a pure function (src/storage-stats.js).
   async function buildStorage(opts = {}) {
-    const items = await allSessionItems({ usage: true })
+    const { items, directoryComplete, key } = await allSessionItemsDetailed({ usage: true })
+    assertCurrent(key)
     const raw = Number(opts && opts.topN)
     const topN = Number.isInteger(raw) && raw > 0 ? Math.min(raw, MAX_STORAGE_TOP) : 10
-    return aggregateStorage(items, { topN })
+    return { payload: { ...aggregateStorage(items, { topN }), directoryComplete }, key }
   }
 
   // Archive conversations that have been idle past the configured window.
@@ -1787,7 +1423,8 @@ export function apply(ctx) {
     if (!(opts && opts.force) && autoArchive.isFresh(store, now)) {
       return { ok: true, skipped: 'throttled', archived: 0, lastRunAt: store.lastRunAt, lastArchivedCount: store.lastArchivedCount }
     }
-    const { items, usage } = await allSessionItemsDetailed({ usage: true })
+    const { items, usage, key } = await allSessionItemsDetailed({ usage: true })
+    assertCurrent(key)
     // SessionHandle 世代没有可靠的「最后活跃时间」（无 locate/mtime，快照也不
     // 携带事件时间）。无法证明会话闲置 → 一律跳过，绝不猜测（宁可漏归档，
     // 不能错归档）。UI 会如实展示该降级。
@@ -1822,15 +1459,34 @@ export function apply(ctx) {
   // 标题原先「首次调用算一次就永久缓存」，日志之后再变也不会更新——标题会陈旧。
   // 现在复用 metaCache：每次调用只 stat 一遍，日志没变直接取缓存，变了才重解码，
   // 既不会陈旧也不会回到「每次全量解码」。
+  let prunedKey = null
+  async function retireHidden(key, visible) {
+    assertCurrent(key)
+    metaCache.retain(visible)
+    for (const map of [authorityTitleCache, warmQueue, warmFail, emptyScanCache, refineQueue]) {
+      for (const id of map.keys()) if (!visible.has(id)) { map.delete(id); metaCache.invalidate(id) }
+    }
+    if (prunedKey === key) return
+    if (key !== '[]') {
+      for (const index of [titleIndex, emptyIndex]) {
+        const dropped = Object.keys(await index.entries()).filter(id => !visible.has(id))
+        assertCurrent(key)
+        for (const id of dropped) metaCache.invalidate(id)
+        await index.remove(dropped)
+      }
+    }
+    prunedKey = typeof key === 'function' ? null : key
+    assertCurrent(key)
+  }
+
   async function sidebarAuthority() {
-    const ids = []
-    let entries = []
-    try { entries = await persistence.listEntries() } catch (e) { entries = [] }
-    if (!Array.isArray(entries)) entries = []
-    for (const entry of entries) ids.push(entry.id)
-    const sessions = ctx.get('sessions')
-    try { if (sessions) sessions.list().forEach((session) => { const sid = String(session.id); if (!ids.includes(sid)) ids.push(sid) }) } catch (e) {}
+    const snapshot = await directory()
+    const { account, live: sessions, directoryComplete, key } = snapshot
     const store = await readTrashStore()
+    const trash = new Set(store.items.map(item => item.sessionId))
+    const entries = snapshot.entries.filter(e => !trash.has(e.id))
+    const ids = entries.map(e => e.id)
+    await retireHidden(key, new Set(ids))
     // 墓碑只对「当前不存在」的 id 继续输出；同 id 会话重新出现时必须让位。
     const present = new Set(ids)
     const activeTombstones = store.purgedSessionIds.map(String).filter((id) => !present.has(id))
@@ -1843,7 +1499,8 @@ export function apply(ctx) {
       if (hints) hintsById.set(String(entry.id), hints)
     }
     if (ids.length) {
-      const usage = await collectUsage(entries)
+      const usage = await collectUsage(entries, key)
+      assertCurrent(key)
       const entryById = new Map(entries.map((entry) => [entry.id, entry]))
       const statsById = new Map(ids.map((id) => [
         id,
@@ -1870,6 +1527,7 @@ export function apply(ctx) {
       }
       // P4：与列表构建共用持久标题索引，冷启动零解码。
       const persisted = await hydrateFromPersist(unresolved, statsById)
+      assertCurrent(key)
       for (const [id, meta] of persisted) {
         const entry = entryById.get(id)
         const header = entry && entry.header ? entry.header : null
@@ -1882,7 +1540,8 @@ export function apply(ctx) {
       const rest = unresolved.filter((id) => !persisted.has(id))
       // issue #8：缺失标题不在请求路径上同步投影（runtime 投影 = 逐条整本解码），
       // 交后台预热补齐；侧栏高频轮询会让补齐结果自然浮现。
-      if (rest.length) enqueueWarm(rest, statsById, entryById)
+      assertCurrent(key)
+      if (rest.length) enqueueWarm(rest, statsById, entryById, key)
       for (const id of ids) {
         const meta = metaCache.get(id, statsById.get(id)) || persisted.get(id) || projectionMeta.get(id) || null
         if (meta && meta.title) authorityTitleCache.set(id, String(meta.title))
@@ -1899,6 +1558,7 @@ export function apply(ctx) {
     const refineWanted = []
     let emptyStore = null
     try { emptyStore = await emptyIndex.entries() } catch (e) { emptyStore = null }
+    assertCurrent(key)
     const nowTs = Date.now()
     for (const entry of entries) {
       const id = String(entry.id)
@@ -1929,14 +1589,16 @@ export function apply(ctx) {
       if (info) lineage[id] = { origin: info.origin, parentSession: info.parentSession, delegationDepth: info.delegationDepth, empty: verdict }
       else if (verdict === true) lineage[id] = { origin: null, parentSession: null, delegationDepth: 0, empty: true }
     }
-    enqueueRefine(refineWanted)
+    assertCurrent(key)
+    enqueueRefine(refineWanted, key)
     // 缓存只保留「本轮仍是候选」的会话，防止 Map 随历史会话无限增长。
     for (const key of emptyScanCache.keys()) {
       const rec = emptyScanCache.get(key)
       if (!rec || !emptyScanCandidate(rec.sizeBytes)) emptyScanCache.delete(key)
     }
     const payload = {
-      titles: Object.fromEntries(authorityTitleCache),
+      visibleSessionIds: ids, directoryComplete,
+      titles: Object.fromEntries(ids.filter(id => authorityTitleCache.has(id)).map(id => [id, authorityTitleCache.get(id)])),
       trashedSessionIds: store.items.map((item) => String(item.sessionId)),
       // issue #16：回收站按 cwd 的条数。折叠分组下上游把 group.sessions 收回成
       // 空数组，client 拿不到成员 id，只能用「组内会话总数 − 本组回收站条数」
@@ -1944,7 +1606,7 @@ export function apply(ctx) {
       trashedCountByCwd: (() => {
         const acc = {}
         for (const item of store.items) {
-          const cwd = typeof item.cwd === 'string' ? item.cwd : ''
+          const cwd = account.describe(String(item.sessionId), item.cwd).workspacePath
           if (!cwd) continue
           acc[cwd] = (acc[cwd] || 0) + 1
         }
@@ -1965,7 +1627,8 @@ export function apply(ctx) {
       const noticeRows = await moveNotices.list()
       if (noticeRows.length) payload.moveNotices = noticeRows
     } catch (e) { /* 通知通道坏了不影响侧栏主数据 */ }
-    return payload
+    assertCurrent(key)
+    return { payload, key }
   }
 
   // 空会话判定缓存（进程内）：id → { sizeBytes, empty }。日志没变（sizeBytes
@@ -1997,11 +1660,11 @@ export function apply(ctx) {
     if (typeof refineKickTimer.unref === 'function') refineKickTimer.unref()
   }
 
-  function enqueueRefine(items) {
+  function enqueueRefine(items, scope) {
     if (!items || !items.length || !refineCapable()) return
     for (const { id, sizeBytes } of items) {
       if (emptyScanCache.has(id) && emptyScanCache.get(id).sizeBytes === sizeBytes) continue
-      refineQueue.set(id, { sizeBytes })
+      refineQueue.set(id, { sizeBytes, scope })
     }
     scheduleRefine()
   }
@@ -2019,6 +1682,7 @@ export function apply(ctx) {
             // issue #18 第 5 条：只收事件类型会把「插件注入上下文」的会话误判成
             // 有内容。`agent/inbox/spliced` 需要看插入项来源，这里只留判定所需的
             // 最小信息（source 对象 + removedCount），绝不把消息正文带进内存。
+            assertCurrent(desc.scope)
             const events = []
             await persistence.inspectSession(id, { onEvents: (b) => {
               for (const ev of b || []) {
@@ -2039,14 +1703,16 @@ export function apply(ctx) {
                 })
               }
             } })
+            assertCurrent(desc.scope)
             const isEmpty = isEmptyEventTypes(events)
             emptyScanCache.set(id, { sizeBytes: desc.sizeBytes, empty: isEmpty })
             persistBatch[id] = { empty: isEmpty ? 1 : 0, fingerprint: `sz:${desc.sizeBytes}`, updatedAt: Date.now() }
           } catch (e) {
             // 失败兜底：非空（止 churn），但只进内存，不落盘。
-            emptyScanCache.set(id, { sizeBytes: desc.sizeBytes, empty: false })
+            try { assertCurrent(desc.scope); emptyScanCache.set(id, { sizeBytes: desc.sizeBytes, empty: false }) } catch {}
           }
         }
+        for (const [id, desc] of batch) { try { assertCurrent(desc.scope) } catch { delete persistBatch[id] } }
         if (Object.keys(persistBatch).length) {
           try { await emptyIndex.merge(persistBatch) } catch (e) { /* 持久层只是加速器 */ }
         }
@@ -2270,35 +1936,8 @@ export function apply(ctx) {
       path: '/archived-sessions/list',
       handler: async (req, res) => {
         try {
-          const state = await archivedState()
-          const ids = state.archivedSessionIds || []
-          // Only surface archived ids that still exist (materialized log or live).
-          // Deleted sessions keep a hidden archive id but no log, so they drop out here.
-          let materialized = new Set()
-          let live = ctx.get('sessions')
-          try {
-            const entries = await persistence.listEntries()
-            materialized = new Set(entries.map((entry) => entry.id))
-          } catch (e) { /* best-effort */ }
-          const trashStore = await readTrashStore()
-          // 墓碑只对「当前不存在」的 id 生效；同 id 会话重新出现时让位。
-          const present = new Set([
-            ...materialized,
-            ...ids.map(String),
-            ...(live && typeof live.list === 'function' ? live.list().map((s) => String(s.id)) : []),
-          ])
-          const tombstones = trashStore.purgedSessionIds.map(String).filter((id) => !present.has(id))
-          const hidden = new Set([...trashStore.items.map((item) => String(item.sessionId)), ...tombstones])
-          const idStrs = ids.map(String).filter((id) => !hidden.has(id) && (materialized.has(id) || (live && live.get(id))))
-          wsByPath = {}
-          try { for (const ent of w.list()) wsByPath[ent.path] = ent } catch (e) { wsByPath = {} }
-          // issue #8：归档列表也复用「缓存直读 + 后台预热」的统一管线。
-          // 旧实现逐条 resolveOne(id)（无 header、无指纹）——冷启动对每条归档
-          // 会话整本解码，且连进程内缓存都永远命中不了。
-          const wanted = new Set(idStrs)
-          const detailed = await allSessionItemsDetailed()
-          const items = detailed.items.filter((it) => wanted.has(String(it.sessionId)) && it.archived)
-          for (const it of items) delete it.archived
+          const { items } = await allSessionItemsDetailed({ onlyArchived: true })
+          for (const item of items) delete item.archived
           json(res, { items })
         } catch (e) {
           json(res, { error: String((e && e.message) || e) }, 500)
@@ -2402,7 +2041,11 @@ export function apply(ctx) {
       handler: async (req, res) => {
         try {
           await cleanupExpiredTrash()
-          const list = await readTrash()
+          const account = workspaceAccount(w)
+          const list = (await readTrash()).map(item => {
+            const scope = account.describe(String(item.sessionId), item.cwd)
+            return { ...item, ...scope, cwd: scope.workspacePath }
+          })
           list.sort((a, b) => (b.deletedAt || 0) - (a.deletedAt || 0))
           const store = await readTrashStore()
           json(res, { schemaVersion: store.schemaVersion, settings: store.settings, purgedSessionIds: store.purgedSessionIds, items: list })
@@ -2540,10 +2183,27 @@ export function apply(ctx) {
           // usage:true：updatedAt(=日志文件 mtime) 随行带出——3.7.0 分支聚拢的
           // createdAt 缺失回退键（logic.branchTimeKey）。collectUsage 本就在
           // allSessionItemsDetailed 内无条件执行，成本≈纯 payload 增加。
-          json(res, { items: await allSessionItems({ usage: true }), warmPending: warmPendingNow() })
+          const body = await readJsonBody(req)
+          const { items, directoryComplete, key } = await allSessionItemsDetailed({ usage: true, includeArchived: body?.includeArchived === true })
+          if (key !== undefined) assertCurrent(key)
+          json(res, { items, directoryComplete, warmPending: warmPendingNow() })
         } catch (e) {
           json(res, { error: String((e && e.message) || e) }, 500)
         }
+      },
+    }))
+
+    disposers.push(ctx.webServer.register({
+      kind: 'exact', path: '/archived-sessions/menu-state',
+      handler: async (req, res) => {
+        try {
+          const sessionId = requireSessionId((await readJsonBody(req))?.sessionId)
+          const starred = await stars.has(sessionId)
+          const workspaces = w.list()
+          const workspacePath = workspaces.find(ws => ws.sessionIds?.includes(sessionId))?.path || null
+          json(res, { sessionId, starred, workspacePath,
+            workspaces: workspaces.map(({ id: workspaceId, title, path }) => ({ workspaceId, title, path })) })
+        } catch (e) { json(res, { error: e.message }, errorStatus(e)) }
       },
     }))
 
@@ -2751,7 +2411,9 @@ export function apply(ctx) {
       path: '/archived-sessions/sidebar-state',
       handler: async (req, res) => {
         try {
-          json(res, await sidebarAuthority())
+          const { payload, key } = await sidebarAuthority()
+          assertCurrent(key)
+          json(res, payload)
         } catch (e) {
           json(res, { error: String((e && e.message) || e) }, errorStatus(e))
         }
@@ -2805,8 +2467,10 @@ export function apply(ctx) {
           // 缓存读取与 enqueueWarm 使用。
           const lineageStats = new Map()
           const lineageHeaders = new Map()
-          try {
-            for (const entry of await persistence.listEntries()) {
+          const snapshot = await directory()
+          assertCurrent(snapshot.key)
+          {
+            for (const entry of snapshot.entries) {
               addHeader(entry.header, entry.sizeBytes)
               const eid = entry && entry.id != null ? String(entry.id) : null
               if (eid) {
@@ -2823,14 +2487,9 @@ export function apply(ctx) {
               }
               if (entry && entry.id != null) persistedIds.add(String(entry.id))
             }
-          } catch (e) { /* best-effort */ }
-          const liveIds = new Set()
-          const live = ctx.get('sessions')
-          try {
-            if (live && typeof live.list === 'function') {
-              live.list().forEach((s) => { liveIds.add(String(s.id)); addHeader(s.header, undefined) })
-            }
-          } catch (e) { /* best-effort */ }
+          }
+          const liveIds = new Set(snapshot.entries.filter(e => e.live || snapshot.live?.get?.(e.id)).map(e => e.id))
+          if (!headerById.has(rootId)) return json(res, { error: 'Session is not in the visible directory' }, 404)
           // 墓碑只对「持久层里确实没了」的 id 生效：同 id 会话后来重新出现时
           // 必须让位，不能永久压住新会话（与会话列表同一套规则）。
           for (const id of purgedIds) {
@@ -2870,12 +2529,15 @@ export function apply(ctx) {
           nodes.forEach(walk)
           // v3.6.2 #4：缓存读取 + 预热入队，请求路径零解码。#12：标题按
           // MAX_TITLE 截断，与列表输出口径一致。
+          assertCurrent(snapshot.key)
           const lineageIds = allIds.map(String)
           const { cached: lineageCached, missing: lineageMissing } = metaCache.partition(lineageIds, lineageStats)
           const lineagePersisted = await hydrateFromPersist(lineageMissing, lineageStats)
+          assertCurrent(snapshot.key)
           for (const [id, meta] of lineagePersisted) metaCache.set(id, lineageStats.get(id), meta)
           const lineageRest = lineageMissing.filter((id) => !lineagePersisted.has(id))
-          if (lineageRest.length) enqueueWarm(lineageRest, lineageStats, lineageHeaders)
+          assertCurrent(snapshot.key)
+          if (lineageRest.length) enqueueWarm(lineageRest, lineageStats, lineageHeaders, snapshot.key)
           const truncateTitle = (t) => (t ? (t.length > MAX_TITLE ? t.slice(0, MAX_TITLE) + '…' : t) : null)
           const titleOf = (id) => {
             const key = String(id)
@@ -2884,6 +2546,7 @@ export function apply(ctx) {
           }
           const fill = (n) => { n.title = titleOf(n.sessionId); n.children.forEach(fill) }
           nodes.forEach(fill)
+          assertCurrent(snapshot.key)
           json(res, { parent: { sessionId: rootId, title: titleOf(rootId) }, nodes })
         } catch (e) {
           json(res, { error: String((e && e.message) || e) }, errorStatus(e))
@@ -2904,87 +2567,27 @@ export function apply(ctx) {
       },
     }))
 
-    // Move one conversation to a target workspace (existing path or a new one).
-    disposers.push(ctx.webServer.register({
-      kind: 'exact',
-      path: '/archived-sessions/move',
-      handler: async (req, res) => {
-        try {
-          const body = await readJsonBody(req)
-          const sid = body && typeof body.sessionId === 'string' ? body.sessionId : null
-          const target = body && typeof body.targetPath === 'string' ? body.targetPath : null
-          if (!sid) return json(res, { ok: false, error: 'missing sessionId' }, 400)
-          if (!target) return json(res, { ok: false, error: 'missing targetPath' }, 400)
-          const moved = await moveOrQueue(sid, target)
-          if (moved.queued) return json(res, { sessionId: sid, ...moved })
-          // 移动会改写日志 frame0 的 cwd：元数据（cwd）已变，主动丢弃缓存条目，
-          // 不等 mtime 指纹自然失效（Windows 上 mtime 精度较粗，指纹可能不变）。
-          metaCache.invalidate(sid)
-          // Reindex the host's in-memory sessionPath index so the sidebar
-          // reflects the new grouping immediately (no DSH restart needed).
-          // Do this before replying: drag/drop and menu clients treat a 2xx
-          // response as the commit point and must never announce success while
-          // the sidebar still holds the old workspace index.
-          try { await reindexRegistry() } catch (e) { /* best-effort */ }
-          json(res, { sessionId: sid, ...moved })
-        } catch (e) {
-          json(res, { ok: false, code: e && e.code, error: String((e && e.message) || e) }, errorStatus(e))
-        }
-      },
-    }))
+    // The public registry can attach a session, but cannot change its durable cwd.
+    // Refuse both routes before parsing the request or touching either workspace.
+    for (const path of ['/archived-sessions/move', '/archived-sessions/move-many']) {
+      disposers.push(ctx.webServer.register({
+        kind: 'exact', path,
+        handler: (_req, res) => json(res, {
+          ok: false, code: 'DSM_CAPABILITY_UNAVAILABLE', error: capabilities.actions.move.reason,
+        }, 409),
+      }))
+    }
 
-    // Move many conversations to one target workspace (issue #7). Sequential
-    // on purpose: each move rewrites frame0 (file IO), and one bad session
-    // must not block the rest. Single reindex at the end covers all moves.
-    disposers.push(ctx.webServer.register({
-      kind: 'exact',
-      path: '/archived-sessions/move-many',
-      handler: async (req, res) => {
-        try {
-          const body = await readJsonBody(req)
-          const ids = Array.isArray(body && body.sessionIds)
-            ? [...new Set(body.sessionIds.filter((x) => typeof x === 'string' && x))]
-            : []
-          const target = body && typeof body.targetPath === 'string' ? body.targetPath : null
-          if (!ids.length) return json(res, { ok: false, error: 'missing sessionIds' }, 400)
-          if (!target) return json(res, { ok: false, error: 'missing targetPath' }, 400)
-          let moved = 0
-          const failed = []
-          const queued = []
-          for (const sid of ids) {
-            try {
-              const r = await moveOrQueue(sid, target)
-              if (r && r.queued) { queued.push(sid); continue }
-              // frame0 的 cwd 被改写：与单移动同理由，主动丢缓存不等指纹失效。
-              metaCache.invalidate(sid)
-              moved++
-            } catch (e) {
-              const err = e && e.code ? { sessionId: sid, error: String((e && e.message) || e), code: e.code } : { sessionId: sid, error: String((e && e.message) || e) }
-              failed.push(err)
-            }
-          }
-          try { await reindexRegistry() } catch (e) { /* best-effort */ }
-          json(res, {
-            moved,
-            failed,
-            ...(queued.length > 0 ? { queued, notes: [`${queued.length} 个会话已排队（正被 DSH 打开），重启 DSH 后会自动完成；重启后请先别打开它们。`] } : {}),
-          })
-        } catch (e) {
-          json(res, { ok: false, code: e && e.code, error: String((e && e.message) || e) }, errorStatus(e))
-        }
-      },
-    }))
-
-    // 待移动队列：查看 / 取消（会话被占用时排队，释放后自动完成）。
+    // Historical requests are inspectable; cancellation never executes a move.
     disposers.push(ctx.webServer.register({
       kind: 'exact',
       path: '/archived-sessions/pending-moves',
       handler: async (req, res) => {
         try {
           const items = await pendingMoves.list()
-          json(res, { items: items.map((i) => ({ sessionId: i.sessionId, targetPath: i.targetPath, queuedAt: i.queuedAt, attempts: i.attempts })) })
+          json(res, { items })
         } catch (e) {
-          json(res, { error: String((e && e.message) || e) }, 500)
+          json(res, { error: String((e && e.message) || e) }, errorStatus(e))
         }
       },
     }))
@@ -2994,9 +2597,7 @@ export function apply(ctx) {
       handler: async (req, res) => {
         try {
           const body = await readJsonBody(req)
-          const ids = parseIds(body)
-          if (!ids || ids.length === 0) return json(res, { ok: false, error: 'missing sessionIds' }, 400)
-          const removed = await pendingMoves.remove(ids)
+          const removed = await pendingMoves.cancel(body)
           json(res, { ok: true, removed })
         } catch (e) {
           json(res, { ok: false, error: String((e && e.message) || e) }, errorStatus(e))
@@ -3086,7 +2687,9 @@ export function apply(ctx) {
       handler: async (req, res) => {
         try {
           const body = await readJsonBody(req)
-          json(res, await buildStorage({ topN: body && body.topN }))
+          const { payload, key } = await buildStorage({ topN: body && body.topN })
+          assertCurrent(key)
+          json(res, payload)
         } catch (e) {
           json(res, { error: String((e && e.message) || e) }, 500)
         }

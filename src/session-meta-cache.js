@@ -155,6 +155,7 @@ export function createSessionMetaCache(opts = {}) {
       map.delete(key)
       return had
     },
+    retain(ids) { for (const id of map.keys()) if (!ids.has(id)) map.delete(id) },
     clear() { map.clear() },
     get size() { return map.size },
     stats() { return { size: map.size, hits, misses, ttlMs } },

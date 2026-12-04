@@ -105,5 +105,15 @@ export function createStarIndex(options = {}) {
     return setStarred(ids, false)
   }
 
-  return { read, write, mutate, setStarred, removeIds, indexPath, dir }
+  async function has(id) {
+    await mutation
+    let raw
+    try { raw = JSON.parse(readFileSync(indexPath, 'utf8')) }
+    catch (error) { if (error.code === 'ENOENT') return false; throw error }
+    const ids = Array.isArray(raw) ? raw : raw?.starredSessionIds
+    if (!Array.isArray(ids) || !ids.every(isSafeSessionId)) throw new Error('Invalid star index')
+    return ids.includes(id)
+  }
+
+  return { read, has, write, mutate, setStarred, removeIds, indexPath, dir }
 }

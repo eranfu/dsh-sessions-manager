@@ -215,19 +215,6 @@ test('host registers the active-session heartbeat route', () => {
   )
 })
 
-test('every client move entry syncs the active session first', () => {
-  for (const route of ["'/archived-sessions/move'", "'/archived-sessions/move-many'"]) {
-    assert.ok(
-      CLIENT.includes(`postActiveAware(${route}`),
-      `移动入口 ${route} 必须走 postActiveAware（先同步活跃会话），否则 host 会拿旧值放行`,
-    )
-    assert.ok(
-      !CLIENT.includes(`postJSON(${route}`),
-      `移动入口 ${route} 不应再裸调 postJSON：绕过了活跃会话同步`,
-    )
-  }
-})
-
 test('client probes its own active session and reports it', () => {
   assert.ok(CLIENT.includes('function dsmActiveSessionId'), '客户端必须有活跃会话探测')
   assert.ok(

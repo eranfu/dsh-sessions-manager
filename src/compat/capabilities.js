@@ -2,15 +2,9 @@
 // action gets its own availability flag plus a Chinese reason, so the UI can
 // disable buttons honestly and the host routes can refuse with a stable error.
 //
-// Guiding rule (revised 2026-09-06 by explicit user decision): the official
-// SessionHandle-era contract (dsh-v0.1.3-alpha.1) exposes NO delete and NO
-// relocation — but legacy implementations were never pure-public either (they
-// used the official `locate` to find the path, then acted on the filesystem
-// directly). The user chose to keep that semi-official approach in the handle
-// era: private-path operations ARE allowed, but only through the guarded
-// derivation in src/handle-era-paths.js (backend root instance field → session
-// directory structure → id ownership) plus handle-era-ops.js (writer probe,
-// backup + rollback). Any derivation failure degrades to "unavailable".
+// Guarded storage inspection for purge does not imply a relocation contract.
+// Changing the header's cwd, the log and workspace membership must be one
+// supported host operation; no such operation exists on these public APIs.
 //
 // Action vocabulary (canonical):
 //   readInspection        read/list/stat the stored log (read-only)
@@ -40,9 +34,6 @@ export function detectCapabilities({ persistence, workspaceRegistry }) {
   const canVerifyExistence = !!(handleApi || legacyRead
     || (persistence && typeof persistence.stat === 'function'))
   const readOk = legacyRead || handleApi
-  const workspaceInternals = !!(workspaceRegistry
-    && workspaceRegistry.headers && workspaceRegistry.sessionPaths
-    && typeof workspaceRegistry.replaceHeaderIndex === 'function')
 
   const matrix = {
     readInspection: action(readOk, '当前 DSH 未提供可识别的会话读取接口'),
@@ -57,15 +48,9 @@ export function detectCapabilities({ persistence, workspaceRegistry }) {
         ? '无法从当前 DSH 后端确认会话存储根目录，已停止物理删除以保护数据安全'
         : '当前 DSH 版本尚未提供经过验证的安全永久删除能力；移入回收站不会释放磁盘空间',
     ),
-    relocateSession: action(
-      (!handleApi && legacyRead && legacyLocate && workspaceInternals)
-      || (handleApi && handleEraRoot && readOk && workspaceInternals),
-      handleApi && !workspaceInternals
-        ? '当前 DSH 未提供工作区注册表内部结构，跨工作区移动后无法即时刷新分组'
-        : handleApi && !handleEraRoot
-          ? '无法从当前 DSH 后端确认会话存储根目录，已停止移动以保护数据安全'
-          : '当前 DSH 版本尚未提供经过验证的跨工作区迁移能力',
-    ),
+    // The public workspace and persistence contracts expose no atomic relocation.
+    // A filesystem path proves neither ownership of the log nor a durable cwd change.
+    relocateSession: action(false, '当前 DSH 未提供可安全跨工作区的原生会话移动接口，不会移动或排队'),
   }
   // Legacy aliases for existing client/routes/tests.
   matrix.read = matrix.readInspection

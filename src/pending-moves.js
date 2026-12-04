@@ -1,126 +1,130 @@
-// Deferred cross-workspace moves ("排队移动").
-//
-// 背景：0.1.5 起会话日志是**单写者**——agent-loop 在 resume 时会话时取写所有权
-// （日志旁的 session.lock 上一个 flock(2)），持有到 agent 卸载；插件既拿不到该
-// 句柄，也没有任何公共 API 能释放别人的所有权（dsh-session 服务只暴露
-// list/get/prepare/enter/fork/flush；`session/disposed` 只在持有它的 fiber 被
-// dispose 时发出）。在占用期硬搬目录会让在写者继续往旧 inode 写、并在旧路径
-// 重建空壳（2026-09-10 实测过），所以唯一安全的做法是**排队等它被释放**。
-//
-// 本模块只负责持久化队列本身（读写/去重/清理），执行时机由 index.js 决定：
-//   - 宿主释放该会话（session/disposed；0.1.5 无用户可见的关闭入口，绝大多数情况
-//     就是进程退出）→ 立刻尝试
-//   - 插件启动后（会话尚未被打开）→ 兜底尝试
-//   - 周期性轻量重试（队列为空时不启动定时器）
-// 写入沿用本仓库其他索引的模式：schemaVersion + 原子写（tmp → rename）。
-
-import { readFileSync } from 'node:fs'
-import { mkdir, rename, writeFile } from 'node:fs/promises'
+// Historical move journals can explain what was requested, not authorize a replay.
+// Keep listing side-effect free. Only an exact cancellation of a pending request
+// can remove a row; do not migrate the document to this reader's schema.
+import { createHash, randomUUID } from 'node:crypto'
+import { readFile, writeFile, rename, unlink, open } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 
-const SCHEMA_VERSION = 1
 const DEFAULT_DIR = process.env.DSH_SESSIONS_MANAGER_PENDING_DIR
-  || process.env.DSH_SESSIONS_MANAGER_STAR_DIR
-  || join(homedir(), '.dsh', 'sessions-manager')
-const MAX_ITEMS = 50
-// 非"占用中"的失败（目标工作区消失、日志损坏…）留在队列里但计数；超过阈值就丢弃，
-// 避免一个永远失败的条目让每次重试都白跑。
-const MAX_ATTEMPTS = 5
+  || process.env.DSH_SESSIONS_MANAGER_STAR_DIR || join(homedir(), '.dsh', 'sessions-manager')
+const textValue = (v) => typeof v === 'string' && v.trim().length > 0
+const object = (v) => v !== null && typeof v === 'object' && !Array.isArray(v)
+const conflict = (message = '移动队列格式无法确认，已保留原文件') => Object.assign(new Error(message), { status: 409 })
 
-function isSafeId(value) {
-  return typeof value === 'string' && value.length > 0 && value.length <= 200
-}
-
-function normalizeStore(raw) {
-  const items = []
-  const seen = new Set()
-  const source = raw && Array.isArray(raw.items) ? raw.items : []
-  for (const item of source) {
-    if (!item || !isSafeId(item.sessionId) || typeof item.targetPath !== 'string' || item.targetPath.length === 0) continue
-    if (seen.has(item.sessionId)) continue
-    seen.add(item.sessionId)
-    items.push({
-      sessionId: String(item.sessionId),
-      targetPath: String(item.targetPath),
-      queuedAt: Number.isFinite(item.queuedAt) ? Number(item.queuedAt) : Date.now(),
-      attempts: Number.isSafeInteger(item.attempts) && item.attempts >= 0 ? Number(item.attempts) : 0,
-    })
-    if (items.length >= MAX_ITEMS) break
-  }
-  return { schemaVersion: SCHEMA_VERSION, items }
-}
-
-/**
- * @param {object} [options]
- * @param {string} [options.dir] 队列所在目录（测试注入临时目录）
- */
-export function createPendingMoveStore(options = {}) {
-  const dir = options.dir || DEFAULT_DIR
-  const indexPath = options.indexPath || join(dir, 'pending-moves.json')
-  let mutation = Promise.resolve()
-
-  async function read() {
-    try {
-      return normalizeStore(JSON.parse(readFileSync(indexPath, 'utf8')))
-    } catch (e) {
-      return normalizeStore(null)
+// JSON.parse validates syntax; these offsets let us cut one row without
+// re-encoding unrelated data (including future numbers outside JS precision).
+function itemRanges(text) {
+  const stack = [], ranges = []
+  let itemsNext = false
+  for (const token of text.matchAll(/("(?:[^"\\]|\\.)*")(\s*:)?|[{}\[\]]/g)) {
+    const s = token[0], at = token.index, parent = stack.at(-1)
+    if (token[1]) {
+      if (parent?.keys && token[2]) {
+        const key = JSON.parse(token[1])
+        if (parent.keys.has(key)) throw conflict()
+        parent.keys.add(key)
+        itemsNext = stack.length === 1 && key === 'items'
+      }
+    } else if (s === '[' || s === '{') {
+      stack.push({ keys: s === '{' ? new Set() : null, items: itemsNext && s === '[', at })
+      itemsNext = false
+    } else {
+      const frame = stack.pop()
+      if (stack.at(-1)?.items) ranges.push([frame.at, at + 1])
     }
   }
-
-  async function write(store) {
-    await mkdir(dir, { recursive: true })
-    const tmp = join(dir, `.pending-moves-${process.pid}-${Date.now()}.tmp`)
-    await writeFile(tmp, JSON.stringify(normalizeStore(store), null, 2), { encoding: 'utf8', mode: 0o600 })
-    await rename(tmp, indexPath)
-  }
-
-  function mutate(mutator) {
-    const operation = mutation.then(async () => {
-      const store = await read()
-      const result = await mutator(store)
-      await write(store)
-      return result
-    })
-    mutation = operation.catch(() => {})
-    return operation
-  }
-
-  return {
-    indexPath,
-    dir,
-    list: async () => (await read()).items,
-    has: async (sessionId) => (await read()).items.some((item) => item.sessionId === String(sessionId)),
-    queue: (sessionId, targetPath) => mutate((store) => {
-      if (!isSafeId(sessionId) || typeof targetPath !== 'string' || targetPath.length === 0) return null
-      const existing = store.items.find((item) => item.sessionId === String(sessionId))
-      if (existing) {
-        existing.targetPath = String(targetPath)
-        existing.attempts = 0
-        return existing
-      }
-      const item = { sessionId: String(sessionId), targetPath: String(targetPath), queuedAt: Date.now(), attempts: 0 }
-      store.items.push(item)
-      if (store.items.length > MAX_ITEMS) store.items.splice(0, store.items.length - MAX_ITEMS)
-      return item
-    }),
-    remove: (sessionIds) => mutate((store) => {
-      const drop = new Set((Array.isArray(sessionIds) ? sessionIds : [sessionIds]).filter(isSafeId).map(String))
-      const before = store.items.length
-      store.items = store.items.filter((item) => !drop.has(item.sessionId))
-      return before - store.items.length
-    }),
-    bumpAttempts: (sessionId) => mutate((store) => {
-      const item = store.items.find((entry) => entry.sessionId === String(sessionId))
-      if (!item) return null
-      item.attempts += 1
-      if (item.attempts >= MAX_ATTEMPTS) {
-        store.items = store.items.filter((entry) => entry.sessionId !== item.sessionId)
-        return { dropped: true, attempts: item.attempts }
-      }
-      return { dropped: false, attempts: item.attempts }
-    }),
-  }
+  return ranges
 }
 
-export { MAX_ITEMS, MAX_ATTEMPTS, SCHEMA_VERSION, normalizeStore }
+function decode(bytes) {
+  let text, doc
+  try {
+    text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes)
+    doc = JSON.parse(text)
+  } catch { throw conflict() }
+  if (!object(doc) || ![1, 2].includes(doc.schemaVersion) || !Array.isArray(doc.items)) throw conflict()
+  const ranges = itemRanges(text), seen = new Set()
+  if (ranges.length !== doc.items.length) throw conflict()
+  const items = doc.items.map((row, i) => {
+    if (!object(row)) throw conflict()
+    const { sessionId, targetPath, queuedAt, attempts } = row
+    if (!textValue(sessionId) || seen.has(sessionId) || !textValue(targetPath) || !Number.isFinite(queuedAt)
+        || !Number.isSafeInteger(attempts) || attempts < 0) throw conflict()
+    seen.add(sessionId)
+    const basic = { sessionId, targetPath, queuedAt, attempts }
+    if (doc.schemaVersion === 1) {
+      if ('requestId' in row || 'phase' in row) throw conflict()
+      const requestId = 'v1-' + createHash('sha256').update(text.slice(...ranges[i])).digest('hex')
+      return { ...basic, requestId, phase: 'pending', cancellable: true }
+    }
+    const { requestId, phase, nextAttemptAt } = row
+    if (!textValue(requestId) || !Number.isFinite(nextAttemptAt) || !['pending', 'executing', 'directory-committed'].includes(phase)) throw conflict()
+    return { ...basic, requestId, phase, nextAttemptAt, cancellable: phase === 'pending' }
+  })
+  return { text, ranges, items }
+}
+
+export function createPendingMoveStore(options = {}) {
+  const dir = options.dir || DEFAULT_DIR, indexPath = options.indexPath || join(dir, 'pending-moves.json')
+  let observedFile = false
+  async function read() {
+    let bytes
+    try { bytes = await readFile(indexPath) } catch (e) {
+      if (e.code !== 'ENOENT') throw e
+      if (observedFile) throw conflict('已读取的移动队列文件现已丢失')
+      return { items: [] }
+    }
+    observedFile = true
+    return decode(bytes)
+  }
+
+  let lastCancellation = Promise.resolve()
+  async function cancel(input, id) {
+    const body = typeof input === 'string' ? { sessionId: input, requestId: id } : input
+    if (!object(body) || !textValue(body.sessionId) || !textValue(body.requestId)
+        || (typeof input !== 'string' && id !== undefined)
+        || Object.keys(body).some((key) => !['sessionId', 'requestId', 'phase', 'targetPath', 'queuedAt', 'attempts', 'nextAttemptAt', 'cancellable'].includes(key))) {
+      throw Object.assign(new Error('请指定单个 sessionId 和 requestId'), { status: 400 })
+    }
+    const key = { sessionId: body.sessionId, requestId: body.requestId }
+    const result = lastCancellation.then(() => cancelExact(key))
+    // File locks serialize different writers, but do not guarantee arrival order.
+    // Preserve this store's call order, even when an earlier request is rejected.
+    lastCancellation = result.catch(() => {})
+    return result
+  }
+
+  async function cancelExact(body) {
+    // Do not create even a directory for an absent journal. Re-read under the
+    // same-file writer lock so two stores/processes cannot remove the row twice.
+    if (!(await read()).items.some((row) => row.sessionId === body.sessionId)) return 0
+    const lock = indexPath + '.cancel.lock', until = Date.now() + 2000
+    let handle
+    while (!handle) {
+      try { handle = await open(lock, 'wx', 0o600) } catch (e) {
+        if (e.code !== 'EEXIST') throw e
+        if (Date.now() >= until) throw conflict('移动队列正在被修改，未取消请求')
+        await delay(10)
+      }
+    }
+    try {
+      const { text, items, ranges } = await read()
+      const i = items.findIndex((row) => row.sessionId === body.sessionId)
+      if (i < 0) return 0
+      if (items[i].requestId !== body.requestId || !items[i].cancellable) throw conflict('请求已更改或已开始，不能取消')
+      const start = i > 0 ? ranges[i - 1][1] : ranges[i][0]
+      const end = i === 0 && ranges.length > 1 ? ranges[1][0] : ranges[i][1]
+      const tmp = `${indexPath}.${randomUUID()}.tmp`
+      try {
+        await writeFile(tmp, text.slice(0, start) + text.slice(end), { flag: 'wx', mode: 0o600 })
+        await rename(tmp, indexPath)
+      } finally { await unlink(tmp).catch((e) => { if (e.code !== 'ENOENT') throw e }) }
+      return 1
+    } finally {
+      try { await handle.close() } finally { await unlink(lock) }
+    }
+  }
+  return { dir, indexPath, list: async () => (await read()).items, cancel }
+}

@@ -87,7 +87,11 @@ export function createPersistenceAdapter(service) {
   const kind = typeof service.open === 'function' ? 'session-handle' : 'legacy'
 
   async function listEntries(options) {
-    return normalizePersistenceList(await service.list(options))
+    const values = await service.list(options)
+    if (!Array.isArray(values)) throw new Error('Invalid session directory response')
+    const entries = normalizePersistenceList(values)
+    if (entries.length !== values.length) throw new Error('Invalid session directory entry')
+    return entries
   }
 
   // Handle-era only: the official lightweight observation. Returns the

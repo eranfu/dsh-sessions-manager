@@ -1,66 +1,12 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { aliveSessionCount, applyTagFilter, ascBranchTime, authoritativeTitleForFirstPaint, branchTimeKey, canDropOnWorkspace, collapsedVisibleTotal, countRenderedVisible, dragAutoScrollStep, effectiveTitleOf, filterShapeFromSaved, filterSnapshotOf, foldBranches, foldOrphanSubagents, foldSubagents, matchWorkspaceFilter, moveNoticeText, noticeToastPlan, openSubagentToast, overflowPlan, pathTail, remainingRows, sessionForNodes, shortId, shouldHideEmptyGroup, STAR_ICON_KEYS, starMenuIconKey, overlayStarred, starMenuLabel, starredOf, tagDeleteConfirm, titleBackfillDecision, TOAST_MAX_MS, TOAST_MIN_MS, toastDurationFor, workspaceForNodes, WS_GONE, WS_UNGROUPED } from '../src/client/logic.js'
+import { aliveSessionCount, applyTagFilter, ascBranchTime, authoritativeTitleForFirstPaint, branchTimeKey, collapsedVisibleTotal, countRenderedVisible, effectiveTitleOf, filterShapeFromSaved, filterSnapshotOf, foldBranches, foldOrphanSubagents, foldSubagents, matchWorkspaceFilter, openSubagentToast, overflowPlan, pathTail, remainingRows, shortId, shouldHideEmptyGroup, STAR_ICON_KEYS, starMenuIconKey, starMenuLabel, starredOf, tagDeleteConfirm, titleBackfillDecision, TOAST_MAX_MS, TOAST_MIN_MS, toastDurationFor, WS_GONE, WS_UNGROUPED } from '../src/client/logic.js'
 
 test('authoritative title only corrects the first cold paint', () => {
   assert.equal(authoritativeTitleForFirstPaint({ firstPaint: true, rendered: '旧 header', authoritative: '最新标题' }), '最新标题')
   assert.equal(authoritativeTitleForFirstPaint({ firstPaint: false, rendered: '刚刚重命名', authoritative: '旧快照' }), null)
   assert.equal(authoritativeTitleForFirstPaint({ firstPaint: true, rendered: '最新标题', authoritative: '最新标题' }), null)
   assert.equal(authoritativeTitleForFirstPaint({ firstPaint: true, rendered: '标题', authoritative: '' }), null)
-})
-
-// ---- canDropOnWorkspace：拖拽同工作区拦截 ----------------------------------
-test('blocks dropping onto the session current workspace', () => {
-  const item = { sessionId: 'a', workspacePath: '/w1' }
-  assert.equal(canDropOnWorkspace(item, { path: '/w1' }), false)
-  assert.equal(canDropOnWorkspace(item, { path: '/w2' }), true)
-})
-
-test('allows sessions without a known workspace path (host arbitrates)', () => {
-  assert.equal(canDropOnWorkspace({ sessionId: 'a', workspacePath: null }, { path: '/w1' }), true)
-  assert.equal(canDropOnWorkspace({ sessionId: 'a' }, { path: '/w1' }), true)
-})
-
-test('rejects malformed dragging or target', () => {
-  assert.equal(canDropOnWorkspace(null, { path: '/w1' }), false)
-  assert.equal(canDropOnWorkspace({ sessionId: 'a' }, null), false)
-})
-
-// ---- sessionForNodes / workspaceForNodes：fiber 行识别 ---------------------
-test('identifies a session row from an authoritative hit', () => {
-  const known = new Map([['s1', { sessionId: 's1', title: 'T', workspacePath: '/w1' }]])
-  const nodes = [{ foo: 1 }, { id: 's1', title: 'stale' }]
-  assert.deepEqual(sessionForNodes(nodes, known), { sessionId: 's1', title: 'T', workspacePath: '/w1' })
-})
-
-test('falls back to the live row heuristic before sidebar-state sync', () => {
-  const live = { id: 's2', title: 'Live', updatedAt: 1 }
-  assert.deepEqual(sessionForNodes([live], new Map()), { sessionId: 's2', title: 'Live', workspacePath: null })
-  // blank 占位行也按会话识别（title/updatedAt/blank 任一存在）。
-  assert.deepEqual(sessionForNodes([{ id: 's3', blank: true }], new Map()), { sessionId: 's3', title: '', workspacePath: null })
-})
-
-test('never mistakes a workspace group for a session', () => {
-  const group = { workspaceId: 'ws1', id: 'ws1', cwd: '/w1', label: 'W1' }
-  assert.equal(sessionForNodes([group], new Map()), null)
-})
-
-test('identifies a workspace header as the drop target', () => {
-  assert.deepEqual(
-    workspaceForNodes([{ unrelated: 1 }, { workspaceId: 'ws1', cwd: '/w1', label: 'W1' }]),
-    { workspaceId: 'ws1', path: '/w1', title: 'W1' },
-  )
-  // label 缺失时回退 cwd。
-  assert.deepEqual(
-    workspaceForNodes([{ workspaceId: 42, cwd: '/w2' }]),
-    { workspaceId: '42', path: '/w2', title: '/w2' },
-  )
-})
-
-test('rejects workspace nodes without a string cwd', () => {
-  assert.equal(workspaceForNodes([{ workspaceId: 'ws1', cwd: null }]), null)
-  assert.equal(workspaceForNodes([{ workspaceId: 'ws1' }]), null)
-  assert.equal(workspaceForNodes([]), null)
 })
 
 // ---- starredOf：收藏过滤 ----------------------------------------------------
@@ -85,26 +31,6 @@ test('starMenuIconKey maps starred state onto the registered icon keys', () => {
   assert.equal(starMenuIconKey(false), STAR_ICON_KEYS.off)
   assert.equal(starMenuIconKey(undefined), STAR_ICON_KEYS.off)
   assert.notEqual(STAR_ICON_KEYS.on, STAR_ICON_KEYS.off)
-})
-
-test('overlayStarred keeps local writes inside the window and drops stale ones', () => {
-  const now = 100000
-  const ttl = 30000
-  const local = new Map([
-    ['fresh-star', { starred: true, at: now - 1000 }],
-    ['fresh-unstar', { starred: false, at: now - 20000 }],
-    ['stale', { starred: true, at: now - ttl - 1 }],
-    ['broken', { starred: true }],
-  ])
-  const { starred, expired } = overlayStarred(['fresh-unstar', 'server-only', 'fresh-star'], local, now, ttl)
-  assert.deepEqual([...starred].sort(), ['fresh-star', 'server-only'])
-  assert.deepEqual(expired.sort(), ['broken', 'stale'])
-})
-
-test('overlayStarred leaves the server set alone when nothing was written locally', () => {
-  const { starred, expired } = overlayStarred(['a', 'b'], new Map(), 1, 1000)
-  assert.deepEqual([...starred].sort(), ['a', 'b'])
-  assert.deepEqual(expired, [])
 })
 
 test('starMenuLabel flips between star and unstar copy', () => {
@@ -271,31 +197,10 @@ test('effectiveTitleOf: 列表值优先，占位回落权威，都没有给空�
 
 // —— T2：排队移动终局通知的文案与投递计划 ——
 
-test('pathTail/moveNoticeText：路径尾段与两种终局文案', () => {
+test('pathTail extracts the portable queue destination label', () => {
   assert.equal(pathTail('/a/b/'), 'b')
   assert.equal(pathTail('C:\\x\\y'), 'y')
   assert.equal(pathTail(null), '')
-  const moved = moveNoticeText({ kind: 'moved', sessionId: 'session-abcdef0123456789', targetPath: '/ws/新项目' })
-  assert.ok(moved.includes('已完成') && moved.includes('新项目'), moved)
-  const gone = moveNoticeText({ kind: 'abandoned', sessionId: 's', attempts: 5, reason: '首行原因\n堆栈' })
-  assert.ok(gone.includes('已放弃') && gone.includes('首行原因') && !gone.includes('堆栈'), gone)
-})
-
-test('noticeToastPlan：seen 过滤、展示最新 2 条、省略句合并、只 ack 已展示', () => {
-  const mk = (id, kind, at) => ({ id, kind, sessionId: 's-' + id, targetPath: '/a/b-' + id, at })
-  const raw = [mk('n1', 'moved', 1), mk('n2', 'abandoned', 2), mk('n3', 'moved', 3)]
-  const plan = noticeToastPlan(raw, new Set(['n1']), 2)
-  assert.deepEqual(plan.ackIds, ['n2', 'n3'])
-  assert.equal(plan.kind, 'err')
-  assert.ok(plan.text.includes('已放弃') && plan.text.includes('b-n3'), plan.text)
-  assert.ok(!plan.text.includes('b-n1'), 'seen 过的不得再出现')
-  const many = Array.from({ length: 5 }, (_, i) => mk('m' + i, 'moved', i + 1))
-  const p2 = noticeToastPlan(many, new Set(), 2)
-  assert.equal(p2.ackIds.length, 2)
-  assert.ok(p2.text.includes('另有 3 条'), '溢出并入省略句，未展示项留在服务端')
-  assert.equal(noticeToastPlan(undefined, new Set()).text, null)
-  assert.equal(noticeToastPlan([{ id: 'x', kind: 'weird', sessionId: 's' }], new Set()).text, null)
-  assert.equal(noticeToastPlan([{ id: 'y', kind: 'moved' }], new Set()).text, null, '缺 sessionId 的畸形条目丢弃')
 })
 
 // —— T3（3.7.0）：foldBranches / branchTimeKey / ascBranchTime 分支聚拢 ————
@@ -887,44 +792,6 @@ test('foldOrphanSubagents tolerates malformed input', () => {
   assert.deepEqual(foldOrphanSubagents([null, { nope: 1 }, { sessionId: 'x' }], null).rows.length, 3)
   // lineage 里没有对应条目 = 普通会话（保持原位），绝不误判成子代理。
   assert.deepEqual(foldOrphanSubagents([{ sessionId: 'x' }], {}).orphans, [])
-})
-
-test('dragAutoScrollStep ramps up inside the top and bottom edge bands', () => {
-  const box = { top: 100, bottom: 1100 } // 1000px 高的列表 → 感应带 64px
-  // 光标在容器上边界之外：满速向上，不会因为超出量无限放大。
-  assert.equal(dragAutoScrollStep({ y: -50, ...box }), -20)
-  // 感应带正中：半速（ceil(20 * 0.5)）。
-  assert.equal(dragAutoScrollStep({ y: 100 + 32, ...box }), -10)
-  // 刚进感应带：最慢一档。
-  assert.equal(dragAutoScrollStep({ y: 100 + 63, ...box }), -1)
-  // 中间死区：不动。
-  assert.equal(dragAutoScrollStep({ y: 600, ...box }), 0)
-  // 底部对称。
-  assert.equal(dragAutoScrollStep({ y: 1100 - 63, ...box }), 1)
-  assert.equal(dragAutoScrollStep({ y: 1100 - 32, ...box }), 10)
-  assert.equal(dragAutoScrollStep({ y: 1200, ...box }), 20)
-})
-
-test('dragAutoScrollStep keeps a dead zone even at the very top and bottom edges', () => {
-  const box = { top: 0, bottom: 1000 }
-  // 正好落在上边界 / 下边界上时方向唯一，不会两边同时命中。
-  assert.ok(dragAutoScrollStep({ y: 0, ...box }) < 0)
-  assert.ok(dragAutoScrollStep({ y: 1000, ...box }) > 0)
-  // 感应带不会超过容器高度的一半：矮容器（40px）中点仍然不动。
-  const short = { top: 200, bottom: 240 }
-  assert.equal(dragAutoScrollStep({ y: 220, ...short }), 0)
-  assert.ok(dragAutoScrollStep({ y: 200, ...short }) < 0)
-  assert.ok(dragAutoScrollStep({ y: 240, ...short }) > 0)
-})
-
-test('dragAutoScrollStep tolerates broken geometry and disabled limits', () => {
-  assert.equal(dragAutoScrollStep(), 0)
-  assert.equal(dragAutoScrollStep({ y: NaN, top: 0, bottom: 100 }), 0)
-  assert.equal(dragAutoScrollStep({ y: 10, top: 100, bottom: 0 }), 0) // 反向 rect
-  assert.equal(dragAutoScrollStep({ y: 10, top: 0, bottom: 100, maxStep: 0 }), 0)
-  assert.equal(dragAutoScrollStep({ y: 10, top: 0, bottom: 100, edge: 0 }), 0)
-  // maxStep 变小，满速跟着变小（常量是可调的）。
-  assert.equal(dragAutoScrollStep({ y: -50, top: 0, bottom: 100, maxStep: 6 }), -6)
 })
 
 // ---- matchWorkspaceFilter：issue #29 的工作区筛选口径 ----------------------

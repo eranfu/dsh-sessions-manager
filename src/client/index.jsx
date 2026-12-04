@@ -3,7 +3,7 @@
  * section (settings.section list slot) that unifies archived-session
  * management and cross-workspace moving. It talks to the host half's
  * /archived-sessions/* JSON routes by fetch, showing every conversation with
- * its archive state and offering archive / restore / delete / move (and batch)
+ * its archive state and offering archive / restore / delete (and batch)
  * actions. All DOM/runtime wiring failures are logged, never thrown — a thrown
  * plugin apply takes down the whole web-shell boot.
  *
@@ -11,7 +11,7 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { aliveSessionCount, applyTagFilter, canDropOnWorkspace, collapsedVisibleTotal, countRenderedVisible, dragAutoScrollStep, effectiveTitleOf, filterShapeFromSaved, filterSnapshotOf, foldBranches, foldOrphanSubagents, foldSubagents, matchWorkspaceFilter, noticeToastPlan, openSubagentToast, overflowPlan, overlayStarred, pathTail, STAR_PATH, remainingRows, sessionForNodes, shortId, shouldHideEmptyGroup, STAR_ICON_KEYS, starMenuIconKey, starMenuLabel, starredOf, tagDeleteConfirm, titleBackfillDecision, toastDurationFor, workspaceForNodes, WS_GONE, WS_UNGROUPED } from './logic.js'
+import { syncChildBadge, cancelQueueItem, queueIdentity, readMenuStar, sidebarProjection, pruneTree, aliveSessionCount, applyTagFilter, collapsedVisibleTotal, countRenderedVisible, effectiveTitleOf, filterShapeFromSaved, filterSnapshotOf, foldBranches, foldOrphanSubagents, foldSubagents, matchWorkspaceFilter, openSubagentToast, overflowPlan, pathTail, STAR_PATH, remainingRows, shortId, shouldHideEmptyGroup, STAR_ICON_KEYS, starMenuIconKey, starMenuLabel, starredOf, tagDeleteConfirm, titleBackfillDecision, toastDurationFor, WS_GONE, WS_UNGROUPED } from './logic.js'
 
 export const inject = ['slots']
 
@@ -149,10 +149,6 @@ body[data-ds-dark-theme] .archv{color-scheme:dark}
 .mv-sheet-title{font-size:13px;font-weight:600;color:var(--dsw-alias-label-primary);margin:0}
 .mv-sheet-close{appearance:none;width:26px;height:26px;color:var(--dsw-alias-label-secondary);background:0 0;border:none;border-radius:7px;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;font-size:16px;line-height:1}
 .mv-sheet-close:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}
-.mv-seg{display:flex;gap:2px;padding:2px;background:var(--dsw-alias-bg-layer-2);border:1px solid var(--dsw-alias-border-l2);border-radius:var(--dsm-radius-sheet);width:100%}
-.mv-segbtn{appearance:none;flex:1;min-height:30px;padding:0 12px;border:none;background:transparent;color:var(--dsw-alias-label-secondary);border-radius:8px;font-size:12px;font-weight:500;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:6px}
-.mv-segbtn:hover:not(:disabled){color:var(--dsw-alias-label-primary)}
-.mv-segbtn-on{background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary);box-shadow:0 1px 2px rgb(0 0 0/.08)}
 .mv-field{display:flex;flex-direction:column;gap:6px}
 .mv-field label.mv-field-label{font-size:12px;font-weight:500;color:var(--dsw-alias-label-secondary)}
 .mv-field select,.mv-field input[type=text]{box-sizing:border-box;appearance:none;width:100%;min-height:34px;padding:0 10px;border:1px solid var(--dsw-alias-border-l2);border-radius:var(--dsm-radius-ctl);background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary);font-size:12px;font-family:inherit}
@@ -246,7 +242,6 @@ function pathName(p) {
 
 // 服务端 409 错误码：会话正被 DSH 占用写权限（0.1.3 单写者机制）。切走会话后
 // 原地重试即可，所以这类失败要给用户一个「重试」入口。
-const BUSY_CODE = 'DSM_SESSION_BUSY'
 
 async function postJSON(path, body) {
   const res = await fetch(path, {
@@ -256,8 +251,7 @@ async function postJSON(path, body) {
   })
   const data = await res.json().catch(() => null)
   if (!res.ok || !data) {
-    // 保留服务端错误码：UI 需要据此区分「可重试」的失败（如 DSM_SESSION_BUSY
-    // —— 会话正被 DSH 占用写权限，切走会话后原地重试即可）与重试也无用的错误。
+    // Preserve route error codes for callers that distinguish stale requests.
     const error = new Error((data && (data.error || data.message)) || `request failed (${res.status})`)
     if (data && data.code) error.code = data.code
     throw error
@@ -363,9 +357,7 @@ async function dsmOpenSessionById(childId, directParentId) {
 //
 // 0.1.7+ / 0.2.x 的 host 进程里没有 activeSession / currentSession /
 // sessions.active 任何一个访问器（实测三个探测全部落空），它根本无从判断用户在
-// 看哪个会话——但必须判断，否则两条保护形同虚设：
-//   * 移动：活跃会话被写锁持有，硬动盘要排队（409 / queued）
-//   * 自动归档：正在看的会话不该被默默归档掉
+// 看哪个会话——但必须判断，否则自动归档会错过用户正在查看的会话。
 // 能看到 UI 状态的是客户端，所以由它周期性上报；host 只在心跳新鲜期内采信
 // （见 src/active-session.js 的 TTL 说明：过期即失效，宁可漏判也不误判）。
 //
@@ -373,7 +365,7 @@ async function dsmOpenSessionById(childId, directParentId) {
 // 启动时恢复的那个选中项，最权威）→ uiWorkspace 的 mainView 引用（mainReference）
 // → 旧核心 sessions.list.getSnapshot().current。
 // 前两者是客户端服务对象上的字段，全部 try/catch 包裹：上游改名/重构只会退化成
-// 「探测不到」（放行移动，移动路径本身有写锁 + 备份回滚兜底），不会抛错。
+// 「探测不到」，不会抛错。
 const DSM_CLIENT_ID = (() => {
   try {
     if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') return crypto.randomUUID()
@@ -406,7 +398,6 @@ let dsmLastActiveReport = { id: null, at: 0 }
 
 /**
  * 上报当前会话。心跳（force=false）在「值没变 + 距上次不足 30s」时跳过网络请求；
- * force=true 用于移动前强制同步——用户在心跳间隔内刚切过会话时，host 手里还是旧值。
  */
 async function reportActiveSession(force) {
   const id = dsmActiveSessionId()
@@ -416,14 +407,6 @@ async function reportActiveSession(force) {
   try {
     await postJSON('/archived-sessions/active-session', { clientId: DSM_CLIENT_ID, sessionId: id })
   } catch (e) { /* host 未就绪 / 路由缺失：静默，下个心跳再试 */ }
-}
-
-// 移动类请求：先同步一次活跃会话，再发真正的移动请求。否则 host 拿旧值放行，
-// 移动中的会话恰好是用户刚切过去的那个（写锁持有 → 只能排队，UI 上表现为「排队」
-// 而不是「已移动」——不算错，但用户点之前本可以选别的会话）。
-async function postActiveAware(path, body) {
-  await reportActiveSession(true).catch(() => null)
-  return postJSON(path, body)
 }
 
 // 设置左导航图标。
@@ -518,14 +501,22 @@ function installSettingsNavIcons(ctx) {
   })
 }
 
-function SessionPanel({ workspacesSvc }) {
-  const [sessions, setSessions] = useState(null)
+function SessionPanel() {
+  const [snapshot, setSnapshot] = useState(null)
+  const [partial, setPartial] = useState(false)
+  const panelRequest = useRef(0)
   const [workspaces, setWorkspaces] = useState([])
   const [capabilities, setCapabilities] = useState(null)
   const initialPrefs = useRef(loadPanelPrefs()).current
   // 注意：'storage' 已从可持久化取值中移除（它不再是视图），旧版残留的
   // filter='storage' 会自动回落到 'all'，避免落到一个已不存在的界面。
-  const [filter, setFilter] = useState(() => ['all', 'active', 'archived', 'starred', 'empty', 'trash'].includes(initialPrefs.filter) ? initialPrefs.filter : 'all')
+  const [filter, setFilter] = useState(() => ['all', 'active', 'starred', 'empty', 'trash'].includes(initialPrefs.filter) ? initialPrefs.filter : 'all')
+  const history = filter === 'archived'
+  const sessions = snapshot?.history === history ? snapshot.rows : null
+  const setSessions = (value) => setSnapshot(previous => {
+    if (typeof value !== 'function') return { history, rows: value }
+    return previous?.history === history ? { history, rows: value(previous.rows) } : previous
+  })
   // 低频分类折叠区：挂载时若选中的就是低频分类（偏好恢复/上次停留）则展开，
   // 保证激活 tab 始终可见；平时由箭头 hover/点按控制。
   const [moreOpen, setMoreOpen] = useState(() => ['starred', 'empty', 'trash'].includes(initialPrefs.filter))
@@ -539,29 +530,33 @@ function SessionPanel({ workspacesSvc }) {
   const [cascadeSub, setCascadeSub] = useState(true)
   useEffect(() => { if (delTarget) setCascadeSub(true) }, [delTarget])
   const [confirmBatch, setConfirmBatch] = useState(false)
-  const [batchMoveOpen, setBatchMoveOpen] = useState(false)
   const [busy, setBusy] = useState(null)
-  const [openMove, setOpenMove] = useState(null)
-  const [moveMode, setMoveMode] = useState('existing')
-  const [targetWs, setTargetWs] = useState('')
-  const [newPath, setNewPath] = useState('')
   const [error, setError] = useState(null)
-  // 可重试的失败：{ run } —— run 是「把刚才那一步原样再做一次」的闭包。存对象
-  // 而非裸函数，避免被 useState 当成更新函数吃掉。没有它时错误条的「重试」退回
-  // 刷新列表（refresh）。
-  const [retry, setRetry] = useState(null)
   const [toast, setToast] = useState(null)
-  const [picking, setPicking] = useState(false)
   const [trash, setTrash] = useState([])
-  // T2：待移动队列小节（D4 拍板随本期）——README 承诺了查看/取消，路由早就有，
-  // 缺的只是入口。刷新尽力而为：失败=没队列，绝不打扰列表主流程。
-  const [pendingQueue, setPendingQueue] = useState([])
-  const cancelQueuedMove = async (sid) => {
+  const [queueOpen, setQueueOpen] = useState(false)
+  const [pendingQueue, setPendingQueue] = useState(null)
+  const [queueError, setQueueError] = useState(null)
+  const queueVersion = useRef(0)
+  const [cancelling, setCancelling] = useState(false)
+  const cancellingRef = useRef(false)
+  const loadQueue = async () => {
+    const version = ++queueVersion.current
+    setQueueError(null); setPendingQueue(null)
     try {
-      await postJSON('/archived-sessions/pending-moves/cancel', { sessionIds: [sid] })
-      showToast('已取消排队，会话留在原工作区', 'ok')
-      setPendingQueue((q) => q.filter((x) => String(x.sessionId) !== String(sid)))
-    } catch (e) { showToast('取消失败：' + String((e && e.message) || e), 'err') }
+      const r = await postJSON('/archived-sessions/pending-moves', {})
+      if (!Array.isArray(r?.items)) throw new Error('无法读取旧队列')
+      if (version === queueVersion.current) setPendingQueue(r.items)
+    } catch (e) { if (version === queueVersion.current) setQueueError(String(e?.message || e)) }
+  }
+  const cancelQueuedMove = async (item) => {
+    if (cancellingRef.current) return
+    cancellingRef.current = true; setCancelling(true)
+    try {
+      const removed = await cancelQueueItem(item, postJSON)
+      showToast(removed ? '已取消这条请求' : '队列记录已变更，请查看最新列表', removed ? 'ok' : 'err')
+    } catch (e) { showToast('未确认取消：' + String(e?.message || e), 'err') }
+    finally { await loadQueue(); cancellingRef.current = false; setCancelling(false) }
   }
   const [trashBusy, setTrashBusy] = useState(null)
   const [trashSettings, setTrashSettings] = useState({ retentionDays: 0 })
@@ -936,9 +931,9 @@ function SessionPanel({ workspacesSvc }) {
     }
   }
 
-  const loadLineage = () => postJSON('/archived-sessions/sidebar-state', {})
-    .then((r) => setLineage((r && r.lineage) || {}))
-    .catch(() => {})
+  const loadLineage = (request) => postJSON('/archived-sessions/sidebar-state', {})
+    .then((r) => { if (request === panelRequest.current) setLineage(Object.fromEntries(sidebarProjection(r).lineage)) })
+    .catch(() => { if (request === panelRequest.current) setLineage({}) })
 
   // kind: 'ok'（默认）| 'err'。停留时长按**字数**给（logic.toastDurationFor）：
   // 固定 2.4s 对"排队/失败"这类几十字的文案根本读不完（用户 2026-09-10 反馈）；
@@ -1012,18 +1007,18 @@ function SessionPanel({ workspacesSvc }) {
   }
 
   const refresh = () => {
+    const request = ++panelRequest.current
     setError(null)
     Promise.all([
-      postJSON('/archived-sessions/sessions', {}),
+      postJSON('/archived-sessions/sessions', history ? { includeArchived: true } : {}),
       postJSON('/archived-sessions/workspaces', {}),
       postJSON('/archived-sessions/capabilities', {}),
     ])
       .then(([s, works, caps]) => {
-        // Permanently-purged sessions must never re-appear here, even if DSH's
-        // in-memory session index still lists them after the file was unlinked.
-        const purged = dsmLoadPurged()
-        const visible = (s.items || []).filter((x) => !purged.has(String(x.sessionId)))
-        setSessions(visible)
+        if (request !== panelRequest.current) return
+        if (!Array.isArray(s?.items)) throw new Error('无法读取会话列表')
+        setDetails({}); setOpenDetails(null); detailsAt.current = {}
+        setPartial(s.directoryComplete === false); setSessions(s.items)
         setWorkspaces(works.items || [])
         setCapabilities(caps || null)
         // 构建指纹打到控制台：面板行为与源码不一致时，第一件事就是核对这行——
@@ -1032,26 +1027,28 @@ function SessionPanel({ workspacesSvc }) {
         setSelected({})
         setDelTarget(null)
         setConfirmBatch(false)
-        loadLineage()
-        if (!targetWs && works.items && works.items.length) setTargetWs(works.items[0].workspaceId)
+        loadLineage(request)
         loadTrash()
         // T4：标签与已存筛选的旁路读取（与 pending-moves 同一先例：失败降级，
         // 不进主错误条）。
         loadTags()
         loadSavedFilters()
-        postJSON('/archived-sessions/pending-moves', {}).then((q) => setPendingQueue((q && q.items) || [])).catch(() => {})
         // 会话集合变了：面板开着就同步刷新；关着则只标脏，等展开时再刷。
         if (storageOpen) loadStorage()
         else storageDirty.current = true
       })
-      .catch((e) => setError(String((e && e.message) || e)))
+      .catch((e) => {
+        if (request !== panelRequest.current) return
+        setSessions(null); setLineage({}); setSelected({}); setDetails({}); setOpenDetails(null)
+        setError(String(e?.message || e))
+      })
   }
 
   useEffect(() => {
+    setLineage({}); setSelected({}); setDetails({}); setOpenDetails(null); detailsAt.current = {}
     refresh()
-    return () => { if (timer.current) clearTimeout(timer.current) }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+    return () => { ++panelRequest.current; if (timer.current) clearTimeout(timer.current) }
+  }, [history])
 
   // v3.6.2 #5：面板只在 mount 拉一次，预热窗口内打开 = 整列占位冻结到手点
   // 「重新加载」。这里挂一个 warm-done 钩子：host 预热从「在途」翻到「完成」
@@ -1060,8 +1057,6 @@ function SessionPanel({ workspacesSvc }) {
   const refreshRef = useRef(null)
   refreshRef.current = refresh
   useEffect(() => dsmOnWarmDone(() => { if (refreshRef.current) refreshRef.current() }), [])
-  // T2：侧栏适配器停用（或宿主未装侧栏）时，排队移动通知走面板 toast 通道。
-  useEffect(() => dsmOnNotice((text, kind) => showToast(text, kind)), [])
 
   useEffect(() => {
     try { localStorage.setItem(PANEL_PREFS_KEY, JSON.stringify({ filter, workspaceFilter, sortBy, groupByLineage })) } catch (e) {}
@@ -1150,17 +1145,12 @@ function SessionPanel({ workspacesSvc }) {
     }
   }, [delTarget, purgeTarget])
 
-  const wsPath = (id) => {
-    const w = workspaces.find((x) => x.workspaceId === id)
-    return w ? w.path : ''
-  }
   // 能力读取：优先 v3.5.2 规范键名，回退旧键名（旧 host / 缓存响应兼容）。
   const actionCapability = (name, legacy) => {
     const source = capabilities && capabilities.actions
     return (source && (source[name] || (legacy && source[legacy]))) || { available: false, reason: '正在检查当前 DSH 的兼容能力…' }
   }
   const canPurge = actionCapability('physicalPurge', 'purge')
-  const canMove = actionCapability('relocateSession', 'move')
   const canRestoreTrash = actionCapability('restoreIndexedSession', 'restoreTrash')
 
   // issue #18 第 1 条：子代理会话不是「一条可管理的会话」，而是父会话的下属。
@@ -1265,10 +1255,11 @@ function SessionPanel({ workspacesSvc }) {
         type="button"
         className="dsm-kids-toggle"
         aria-expanded={open}
+        aria-label={(open ? '收起' : '展开') + ' ' + kids.length + ' 个子代理会话'}
         title={(open ? '收起' : '展开') + ' ' + kids.length + ' 个子代理会话'}
         onClick={() => setOpenKids((s) => ({ ...s, [sessionId]: !s[sessionId] }))}
       >
-        {open ? '▾' : '▸'} {kids.length} 子代理
+        {kids.length}
       </button>
     )
   }
@@ -1432,9 +1423,7 @@ function SessionPanel({ workspacesSvc }) {
         setBusy(null)
         const n = it.title || it.sessionId
         showToast(action === 'archive' ? `已归档「${n}」` : `已恢复「${n}」`)
-        // 单条归档/恢复只是成员标记翻转：本地更新即可，不走整表 refresh
-        //（refresh 会清空多选状态；host 侧缓存已把列表成本压到 stat 级别）。
-        setSessions((s) => s && s.map((x) => (x.sessionId === it.sessionId ? { ...x, archived: action === 'archive' } : x)))
+        setSessions(null); dsmInvalidateSidebar(); refresh()
       })
       .catch((e) => { setBusy(null); setError(String((e && e.message) || e)) })
   }
@@ -1454,7 +1443,7 @@ function SessionPanel({ workspacesSvc }) {
         // 不整表 refresh——refresh 会清空多选状态。
         setSessions((s) => s && s.filter((x) => !gone.has(String(x.sessionId))))
         loadTrash()
-        dsmLoadTrashIds()
+        dsmInvalidateSidebar()
       })
       .catch((e) => { setBusy(null); setDelTarget(null); setError(String((e && e.message) || e)) })
   }
@@ -1520,7 +1509,7 @@ function SessionPanel({ workspacesSvc }) {
         applyAa(r)
         const n = r.archived || 0
         if (r.skipped === 'disabled') showToast('自动归档未启用')
-        else { showToast(`已自动归档 ${n} 个会话`); if (n > 0) refresh() }
+        else { showToast(`已自动归档 ${n} 个会话`); if (n > 0) { setSessions(null); dsmInvalidateSidebar(); refresh() } }
       })
       .catch((e) => { setAaBusy(false); setError(String((e && e.message) || e)) })
   }
@@ -1535,6 +1524,7 @@ function SessionPanel({ workspacesSvc }) {
         const cascaded = Number((r && r.cascaded) || 0)
         const base = r && r.workspaceGone ? '已恢复会话（原工作区已删除，会话暂归「未分组」）' : '已恢复会话'
         showToast(base + (cascaded ? `，连同 ${cascaded} 个子代理会话` : ''))
+        dsmInvalidateSidebar()
         loadTrash()
         refresh()
       })
@@ -1544,7 +1534,7 @@ function SessionPanel({ workspacesSvc }) {
     if (trashBusy) return
     setTrashBusy(sid)
     postJSON('/archived-sessions/trash/purge', { sessionId: sid })
-      .then(() => { setTrashBusy(null); showToast('已彻底删除'); dsmMarkPurged([sid]); dsmLoadTrashIds(); loadTrash() })
+      .then(() => { setTrashBusy(null); showToast('已彻底删除'); dsmInvalidateSidebar(); loadTrash() })
       .catch((e) => { setTrashBusy(null); setError(String((e && e.message) || e)) })
   }
   const purgeAllTrash = () => {
@@ -1557,8 +1547,7 @@ function SessionPanel({ workspacesSvc }) {
         const rows = result.results || []
         const succeeded = rows.filter((item) => item.ok).map((item) => item.sessionId)
         const failed = rows.filter((item) => !item.ok)
-        if (succeeded.length) dsmMarkPurged(succeeded)
-        dsmLoadTrashIds()
+        dsmInvalidateSidebar()
         loadTrash()
         if (failed.length) {
           const first = failed[0]
@@ -1566,44 +1555,6 @@ function SessionPanel({ workspacesSvc }) {
         } else showToast('已清空回收站')
       })
       .catch((e) => { setTrashBusy(null); setError(String((e && e.message) || e)) })
-  }
-
-  const doMove = (it) => {
-    if (!canMove.available) { setError(canMove.reason || '当前环境不支持跨工作区移动'); return }
-    const targetPath = moveMode === 'new' ? newPath.trim() : wsPath(targetWs)
-    if (!targetPath) { setError('请选择已有工作区或输入新的目标目录路径'); return }
-    setBusy(it.sessionId)
-    setError(null)
-    postActiveAware('/archived-sessions/move', { sessionId: it.sessionId, targetPath })
-      .then((r) => {
-        setBusy(null)
-        setOpenMove(null)
-        setMoveMode('existing')
-        setNewPath('')
-        // 会话被 DSH 占用（活跃会话 / 未关闭的会话）：服务端已登记排队，等它
-        // 释放（session/disposed）或下次启动时自动完成。不要谎报"已移动"。
-        if (r && r.queued) {
-          showToast(r.notes && r.notes.length ? r.notes.join(' ') : '会话正被 DSH 打开，已排队待移动。', 'err')
-          setRetry(null)
-          refresh()
-          return
-        }
-        showToast(`已把「${it.title || it.sessionId}」移到 ${r.workspaceTitle || targetPath}`)
-        // 非致命提示（如源目录仍有旧代日志未自动清理）：错误样式 + 停留更久，
-        // 让用户来得及读完再去决定怎么处理。
-        if (Array.isArray(r.notes) && r.notes.length > 0) showToast(r.notes.join(' '), 'err')
-        // 移动只改 workspacePath/workspaceTitle：本地替换该行，不整表 refresh。
-        setSessions((s) => s && s.map((x) => (x.sessionId === it.sessionId
-          ? { ...x, workspacePath: r.workspacePath || targetPath, workspaceTitle: r.workspaceTitle || targetPath }
-          : x)))
-        setRetry(null)
-      })
-      .catch((e) => {
-        setBusy(null)
-        setError(String((e && e.message) || e))
-        // 会话被 DSH 占用写权限：切走会话后原地重试即可，不必重新选目标。
-        setRetry(e && e.code === BUSY_CODE ? { run: () => doMove(it) } : null)
-      })
   }
 
   const doBatch = (action) => {
@@ -1619,84 +1570,15 @@ function SessionPanel({ workspacesSvc }) {
         const n = (r && (r.archived || r.restored || r.deleted)) || selIds.length
         // 批量删默认也级联子代理：如实说明连带回收了多少，避免「数量对不上」。
         const cascaded = Number((r && r.cascaded) || 0)
+        setSessions(null); dsmInvalidateSidebar()
         showToast(`已处理 ${n} 个会话${cascaded ? `（连同 ${cascaded} 个子代理会话）` : ''}`)
         refresh()
       })
       .catch((e) => { setBusy(null); setConfirmBatch(false); setError(String((e && e.message) || e)) })
   }
 
-  // issue #7：批量移动到同一个目标工作区。失败逐条回报，不中断其余会话。
-  // 传入 ids 时只搬这些（用于「重试失败的会话」），否则搬当前选中。
-  const doBatchMove = (retryIds) => {
-    const ids = (Array.isArray(retryIds) && retryIds.length) ? retryIds : selIds
-    if (!ids.length || busy) return
-    if (!canMove.available) { setError(canMove.reason || '当前环境不支持跨工作区移动'); return }
-    const targetPath = moveMode === 'new' ? newPath.trim() : wsPath(targetWs)
-    if (!targetPath) { setError('请选择已有工作区或输入新的目标目录路径'); return }
-    setBusy('__batch__')
-    setError(null)
-    setRetry(null)
-    postActiveAware('/archived-sessions/move-many', { sessionIds: ids, targetPath })
-      .then((r) => {
-        setBusy(null)
-        setBatchMoveOpen(false)
-        setMoveMode('existing')
-        setNewPath('')
-        const moved = (r && r.moved) || 0
-        const failed = (r && Array.isArray(r.failed)) ? r.failed : []
-        const queued = (r && Array.isArray(r.queued)) ? r.queued : []
-        if (queued.length) {
-          // 活跃/被占用的会话：服务端已排队，下次重启 DSH 时自动完成。
-          showToast(`${queued.length} 个会话已排队（正被 DSH 打开），重启 DSH 后自动完成；请先别打开它们。`, 'err')
-        }
-        if (failed.length) {
-          // 短 ID 列表 + 首个失败原因：长 UUID 全列出来不可读，原因只给第一条
-          // （通常同批失败同因），完整原因仍可在控制台网络面板查到。
-          const firstReason = failed[0] && failed[0].error ? `，首个原因：${failed[0].error.split('\n')[0]}` : ''
-          setError(`已移动 ${moved} 个会话，${failed.length} 个失败（${failed.map((f) => shortId(f.sessionId)).join('、')}）${firstReason}`)
-          // 被 DSH 占用写权限的那几个：切走会话后重试仍有戏，只重投这几条。
-          const busyIds = failed.filter((f) => f.code === BUSY_CODE).map((f) => f.sessionId)
-          setRetry(busyIds.length ? { run: () => doBatchMove(busyIds) } : null)
-        } else if (moved > 0) {
-          showToast(`已把 ${moved} 个会话移到 ${targetPath}`)
-          setRetry(null)
-        } else {
-          setRetry(null)
-        }
-        clearSel()
-        refresh()
-      })
-      .catch((e) => {
-        setBusy(null)
-        setError(String((e && e.message) || e))
-        setRetry(e && e.code === BUSY_CODE ? { run: () => doBatchMove(ids) } : null)
-      })
-  }
-
-  const openMoveFor = (it) => {
-    if (!canMove.available) { setError(canMove.reason || '当前环境不支持跨工作区移动'); return }
-    if (openMove === it.sessionId) { setOpenMove(null); return }
-    setOpenTags(null)
-    setTargetWs(workspaces.length ? (targetWs || workspaces[0].workspaceId) : '')
-    setMoveMode('existing')
-    setNewPath('')
-    setOpenMove(it.sessionId)
-  }
-
-  const pickDirectory = async () => {
-    if (!workspacesSvc || picking) return
-    setPicking(true)
-    try {
-      const p = await workspacesSvc.pickDirectory()
-      if (p) { setNewPath(p); setMoveMode('new') }
-    } catch (e) {
-      setError(String((e && e.message) || e))
-    } finally {
-      setPicking(false)
-    }
-  }
-
   const toggleDetails = (it) => {
+    const request = panelRequest.current
     if (openDetails === it.sessionId) { setOpenDetails(null); return }
     if (details[it.sessionId]) {
       // v3.6.2 #11：详情是同生命周期内永不失效的快照，重开永远显示旧数。
@@ -1705,7 +1587,7 @@ function SessionPanel({ workspacesSvc }) {
       const at = detailsAt.current[it.sessionId] || 0
       if (Date.now() - at > 30000) {
         postJSON('/archived-sessions/details', { sessionId: it.sessionId })
-          .then((d) => { detailsAt.current[it.sessionId] = Date.now(); setDetails((m) => ({ ...m, [it.sessionId]: d })) })
+          .then((d) => { if (request !== panelRequest.current) return; detailsAt.current[it.sessionId] = Date.now(); setDetails((m) => ({ ...m, [it.sessionId]: d })) })
           .catch(() => {})
       }
       return
@@ -1713,6 +1595,7 @@ function SessionPanel({ workspacesSvc }) {
     setDetailsLoading(it.sessionId)
     postJSON('/archived-sessions/details', { sessionId: it.sessionId })
       .then((d) => {
+        if (request !== panelRequest.current) return
         detailsAt.current[it.sessionId] = Date.now()
         setDetails((m) => ({ ...m, [it.sessionId]: d }))
         setDetailsLoading(null)
@@ -1733,7 +1616,6 @@ function SessionPanel({ workspacesSvc }) {
   const openTagsFor = (it) => {
     if (!tagsReady) { showToast(tagsState === 'failed' ? '标签数据未能加载，暂时无法编辑标签；重新打开设置面板可重试' : '标签数据还在加载中，稍候再试', 'err'); return }
     if (openTags === it.sessionId) { setOpenTags(null); return }
-    setOpenMove(null)
     setCardTagName('')
     setOpenTags(it.sessionId)
   }
@@ -1743,7 +1625,6 @@ function SessionPanel({ workspacesSvc }) {
     if (id === 'restore') act('restore', it)
     else if (id === 'archive') act('archive', it)
     else if (id === 'delete') setDelTarget(it)
-    else if (id === 'move') openMoveFor(it)
     else if (id === 'tags') openTagsFor(it)
     else if (id === 'details') toggleDetails(it)
   }
@@ -1752,12 +1633,11 @@ function SessionPanel({ workspacesSvc }) {
     const items = it.archived
       ? [
           ['restore', '恢复'],
-          ['move', openMove === it.sessionId ? '收起移动' : '移动'],
           ['tags', '标签'],
           ['details', openDetails === it.sessionId ? '收起详情' : '详情'],
           ['delete', '删除'],
         ]
-      : [['archive', '归档'], ['move', '移动'], ['tags', openTags === it.sessionId ? '收起标签' : '标签'], ['details', '详情'], ['delete', '删除']]
+      : [['archive', '归档'], ['tags', openTags === it.sessionId ? '收起标签' : '标签'], ['details', '详情'], ['delete', '删除']]
     return (
       <div ref={openMenu === it.sessionId ? menuRef : null} className="more-wrap">
         <button
@@ -1771,8 +1651,8 @@ function SessionPanel({ workspacesSvc }) {
         {openMenu === it.sessionId && (
           <div className="more-menu" role="menu">
             {items.map(([id, label]) => {
-              const blocked = (id === 'move' && !canMove.available) || (id === 'tags' && !tagsReady)
-              const blockedTitle = id === 'move' ? canMove.reason : id === 'tags' ? tagsBlockedTitle : undefined
+              const blocked = (id === 'tags' && !tagsReady)
+              const blockedTitle = id === 'tags' ? tagsBlockedTitle : undefined
               return (
               <button
                 key={id}
@@ -1808,7 +1688,7 @@ function SessionPanel({ workspacesSvc }) {
         {sessions !== null && <span className="archv-count" title={groupByLineage ? '子代理会话折叠在父会话下，不计入此数' : undefined} aria-label={`${totalTopCount} 个会话`}>{totalTopCount}</span>}
       </div>
       <p className="archv-sub">
-        统一管理全部会话：归档 / 恢复 / 移动到其他工作区 / 会话详情 / 批量操作，删除会先进入回收站，可在回收站内恢复或彻底清理。
+        统一管理全部会话：归档 / 恢复 / 会话详情 / 批量操作，删除会先进入回收站，可在回收站内恢复或彻底清理。
       </p>
       {error && (
         <div className="archv-err" role="alert">
@@ -1816,26 +1696,23 @@ function SessionPanel({ workspacesSvc }) {
           <button
             type="button"
             className="archv-errretry"
-            title={retry ? '把刚才失败的操作原样再做一次（例如先切走被占用的会话后重试）' : '重新加载会话列表'}
-            onClick={() => {
-              const run = retry && retry.run
-              setRetry(null)
-              if (run) run(); else refresh()
-            }}
-          >重试</button>
+            title="重新加载会话列表" onClick={refresh}
+          >重新加载</button>
+          {history && <button type="button" className="archv-btn" onClick={() => setFilter('all')}>返回当前会话列表</button>}
         </div>
       )}
-      {sessions === null ? (
+      {sessions === null && error ? null : sessions === null ? (
         <div className="archv-skel" aria-label="加载中">
           {[0, 1, 2].map((i) => <div key={i} className="archv-skel-card" />)}
         </div>
       ) : (
         <>
+          {partial && <p role="status">只列出已核实的会话；未归属工作区的离线会话可能不在此列表中。</p>}
           <div className={'sess-fwrap' + (moreOpen ? ' sess-fmore-open' : '') + (filter === 'starred' || filter === 'empty' || filter === 'trash' ? ' sess-fsec-on' : '')}>
             <div className="sess-filter" role="tablist" aria-label="会话筛选">
               <button type="button" role="tab" aria-selected={filter === 'all'} className={'sess-fbtn' + (filter === 'all' ? ' sess-fbtn-on' : '')} onClick={() => { setFilter('all'); clearSel(); setConfirmBatch(false) }}>全部 ({totalTopCount})</button>
               <button type="button" role="tab" aria-selected={filter === 'active'} className={'sess-fbtn' + (filter === 'active' ? ' sess-fbtn-on' : '')} onClick={() => { setFilter('active'); clearSel(); setConfirmBatch(false) }}>活动 ({activeList.length})</button>
-              <button type="button" role="tab" aria-selected={filter === 'archived'} className={'sess-fbtn' + (filter === 'archived' ? ' sess-fbtn-on' : '')} onClick={() => { setFilter('archived'); clearSel(); setConfirmBatch(false) }}>已归档 ({archivedList.length})</button>
+              <button type="button" role="tab" aria-selected={filter === 'archived'} className={'sess-fbtn' + (filter === 'archived' ? ' sess-fbtn-on' : '')} onClick={() => { setFilter('archived'); clearSel(); setConfirmBatch(false) }}>已归档{history ? ` (${archivedList.length})` : ''}</button>
               <span className="sess-fmore" role="tablist" aria-label="更多会话筛选">
                 <button type="button" role="tab" aria-selected={filter === 'starred'} className={'sess-fbtn' + (filter === 'starred' ? ' sess-fbtn-on' : '')} onClick={() => { setFilter('starred'); clearSel(); setConfirmBatch(false) }}>已收藏 ({starredList.length})</button>
                 <button type="button" role="tab" aria-selected={filter === 'empty'} className={'sess-fbtn' + (filter === 'empty' ? ' sess-fbtn-on' : '')} onClick={() => { setFilter('empty'); clearSel(); setConfirmBatch(false) }}>空白 ({emptyList.length})</button>
@@ -1952,18 +1829,25 @@ function SessionPanel({ workspacesSvc }) {
               <div className="dtl-note">标签是会话的自定义标记：新建、重命名、合并、删除都只改标记本身，不会删除或移动任何会话。单个会话的标签数量与标签总数都有服务端上限，超限时会提示并自动回退本地改动。</div>
             </div>
           )}
-          {pendingQueue.length > 0 && (
+          <button type="button" className="archv-btn" aria-expanded={queueOpen} onClick={() => {
+            if (!queueOpen) loadQueue()
+            else { ++queueVersion.current; setPendingQueue(null) }
+            setQueueOpen(!queueOpen)
+          }}>旧版移动请求</button>
+          {queueOpen && (
             <div className="mv-sheet" aria-label="待移动队列">
               <div className="mv-sheet-head">
-                <h3 className="mv-sheet-title">待移动队列 · {pendingQueue.length}</h3>
+                <h3 className="mv-sheet-title">旧版移动请求{pendingQueue ? ` · ${pendingQueue.length}` : ''}</h3>
               </div>
-              <div className="dtl-note">这些会话正被 DSH 打开着，官方只在进程退出时释放写权限；释放后插件会自动完成移动，也可重启 DSH 让它在启动头几秒抢先补跑。</div>
-              {pendingQueue.map((q) => (
-                <div key={String(q.sessionId)} className="dsm-kid-row">
+              <div className="dtl-note">这里保留旧版留下的请求，不会执行移动。取消只移除所选请求，不会更改会话。</div>
+              {queueError ? <div role="alert">{queueError} <button type="button" className="archv-btn" onClick={loadQueue}>重新读取</button></div>
+                : pendingQueue === null ? <div role="status">读取中…</div> : !pendingQueue.length ? <div>没有遗留请求</div> : null}
+              {(pendingQueue || []).map((q, index) => (
+                <div key={q.requestId || index} className="dsm-kid-row">
                   <span className="dsm-kid-name" title={`${q.sessionId} → ${q.targetPath || ''}`}>{shortId(q.sessionId)}… → {pathTail(q.targetPath) || '目标工作区'}</span>
                   <span className="dsm-kid-acts">
                     {Number.isSafeInteger(q.attempts) && q.attempts > 0 ? <span className="maint-note">已失败 {q.attempts} 次</span> : null}
-                    <button type="button" className="archv-btn" onClick={() => cancelQueuedMove(q.sessionId)}>取消</button>
+                    <button type="button" className="archv-btn" disabled={cancelling || !queueIdentity(q)} onClick={() => cancelQueuedMove(q)}>取消此请求</button>
                   </span>
                 </div>
               ))}
@@ -2167,7 +2051,7 @@ function SessionPanel({ workspacesSvc }) {
 
           {showSessionList && (topList.length > 0 || orphanSubagents.length > 0) && (
             <div className={'sess-batch' + (selIds.length > 0 ? ' sess-batch-pin' : '')}>
-              <span className="sess-btntext">{selIds.length ? `已选 ${selIds.length} 项` : (filter === 'archived' ? `共 ${archivedList.length} 个归档会话` : filter === 'starred' ? `共 ${starredList.length} 个收藏会话` : `共 ${totalTopCount} 个会话（活动 ${activeList.length} / 已归档 ${archivedList.length}）`)}</span>
+              <span className="sess-btntext">{selIds.length ? `已选 ${selIds.length} 项` : (filter === 'archived' ? `共 ${archivedList.length} 个归档会话` : filter === 'starred' ? `共 ${starredList.length} 个收藏会话` : `共 ${totalTopCount} 个会话`)}</span>
               {/* issue #18 第 3 条：全选只覆盖当前列表里能单独勾选的行；折叠中的
                   子代理 / 分支成员与合成头不参与，避免「选中了看不见的东西」。 */}
               <button type="button" className="archv-btn" disabled={topList.length === 0} title={groupByLineage ? '选中当前列表的会话行（折叠中的子代理与分支成员不会被选中）' : undefined} onClick={selectAll}>全选</button>
@@ -2184,70 +2068,8 @@ function SessionPanel({ workspacesSvc }) {
                       入口，与单条会话的「… → 移到回收站」不一致。各会话视图都给，
                       回收站视图本身不走这个列表（showSessionList 已排除）。 */}
                   <button type="button" className="archv-btn archv-del" disabled={busy !== null} title="移入回收站，可在回收站恢复" onClick={() => doBatch('delete-many')}>{confirmBatch ? '确认删除所选?' : '删除所选'}</button>
-                  {canMove.available && (
-                    <button
-                      type="button"
-                      className="archv-btn"
-                      disabled={busy !== null}
-                      aria-expanded={batchMoveOpen}
-                      onClick={() => setBatchMoveOpen(!batchMoveOpen)}
-                    >
-                      移动所选…
-                    </button>
-                  )}
                   <button type="button" className="archv-btn" onClick={clearSel}>取消选择</button>
                 </>
-              )}
-              {selIds.length > 0 && batchMoveOpen && canMove.available && (
-                <div className="mv-sheet" role="region" aria-label="批量移动到工作区">
-                  <div className="mv-sheet-head">
-                    <h3 className="mv-sheet-title">批量移动 {selIds.length} 个会话</h3>
-                    <button type="button" className="mv-sheet-close" aria-label="关闭" onClick={() => setBatchMoveOpen(false)}>×</button>
-                  </div>
-                  <div className="mv-seg" role="tablist">
-                    <button type="button" role="tab" aria-selected={moveMode === 'existing'} className={'mv-segbtn' + (moveMode === 'existing' ? ' mv-segbtn-on' : '')} onClick={() => setMoveMode('existing')}>已有工作区</button>
-                    <button type="button" role="tab" aria-selected={moveMode === 'new'} className={'mv-segbtn' + (moveMode === 'new' ? ' mv-segbtn-on' : '')} onClick={() => setMoveMode('new')}>新建目录</button>
-                  </div>
-                  {moveMode === 'existing' ? (
-                    <div className="mv-field">
-                      <label className="mv-field-label" htmlFor="mv-batch-ws">目标工作区</label>
-                      <select id="mv-batch-ws" value={targetWs} onChange={(e) => setTargetWs(e.target.value)}>
-                        {workspaces.length === 0 && <option value="">（暂无工作区）</option>}
-                        {workspaces.map((w) => (
-                          <option key={w.workspaceId} value={w.workspaceId}>{w.title} · {w.path}</option>
-                        ))}
-                      </select>
-                    </div>
-                  ) : (
-                    <div className="mv-field">
-                      <label className="mv-field-label" htmlFor="mv-batch-path">新工作区目录路径</label>
-                      <div className="mv-browse-row">
-                        <input
-                          id="mv-batch-path"
-                          type="text"
-                          value={newPath}
-                          onChange={(e) => setNewPath(e.target.value)}
-                          placeholder="例如 /Users/you/Projects/demo 或 ~/demo"
-                        />
-                        <button
-                          type="button"
-                          className="archv-btn"
-                          onClick={pickDirectory}
-                          disabled={busy !== null || picking || !workspacesSvc}
-                          title={!workspacesSvc ? '当前运行环境不支持系统目录选择' : '打开系统目录选择窗口'}
-                        >
-                          {picking ? '选择中…' : '浏览…'}
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                  <div className="mv-foot">
-                    <button type="button" className="archv-btn" onClick={() => setBatchMoveOpen(false)}>取消</button>
-                    <button type="button" className="archv-btn archv-go" disabled={busy !== null} onClick={() => doBatchMove()}>
-                      {busy === '__batch__' && <span className="archv-spin" aria-hidden="true" />}确认移动
-                    </button>
-                  </div>
-                </div>
               )}
             </div>
           )}
@@ -2287,7 +2109,7 @@ function SessionPanel({ workspacesSvc }) {
                   )
                 }
                 const date = fmtDate(it.createdAt)
-                const expanded = openMove === it.sessionId || openTags === it.sessionId
+                const expanded = openTags === it.sessionId
                 return (
                   <div key={it.sessionId} className={'archv-card' + (expanded ? ' archv-card-exp' : '')} role="listitem">
                     <div className="archv-row">
@@ -2330,57 +2152,6 @@ function SessionPanel({ workspacesSvc }) {
                     </div>
                     {groupByLineage && renderKids(it.sessionId, 0)}
                     {groupByLineage && renderBranchGroup(it.sessionId)}
-                    {expanded && (
-                      <div className="mv-sheet" role="region" aria-label="移动到工作区">
-                        <div className="mv-sheet-head">
-                          <h3 className="mv-sheet-title">移动到工作区</h3>
-                          <button type="button" className="mv-sheet-close" aria-label="关闭" onClick={() => setOpenMove(null)}>×</button>
-                        </div>
-                        <div className="mv-seg" role="tablist">
-                          <button type="button" role="tab" aria-selected={moveMode === 'existing'} className={'mv-segbtn' + (moveMode === 'existing' ? ' mv-segbtn-on' : '')} onClick={() => setMoveMode('existing')}>已有工作区</button>
-                          <button type="button" role="tab" aria-selected={moveMode === 'new'} className={'mv-segbtn' + (moveMode === 'new' ? ' mv-segbtn-on' : '')} onClick={() => setMoveMode('new')}>新建目录</button>
-                        </div>
-                        {moveMode === 'existing' ? (
-                          <div className="mv-field">
-                            <label className="mv-field-label" htmlFor="mv-target-ws">目标工作区</label>
-                            <select id="mv-target-ws" value={targetWs} onChange={(e) => setTargetWs(e.target.value)}>
-                              {workspaces.length === 0 && <option value="">（暂无工作区）</option>}
-                              {workspaces.map((w) => (
-                                <option key={w.workspaceId} value={w.workspaceId}>{w.title} · {w.path}</option>
-                              ))}
-                            </select>
-                          </div>
-                        ) : (
-                          <div className="mv-field">
-                            <label className="mv-field-label" htmlFor="mv-new-path">新工作区目录路径</label>
-                            <div className="mv-browse-row">
-                              <input
-                                id="mv-new-path"
-                                type="text"
-                                value={newPath}
-                                onChange={(e) => setNewPath(e.target.value)}
-                                placeholder="例如 /Users/you/Projects/demo 或 ~/demo"
-                              />
-                              <button
-                                type="button"
-                                className="archv-btn"
-                                onClick={pickDirectory}
-                                disabled={busy !== null || picking || !workspacesSvc}
-                                title={!workspacesSvc ? '当前运行环境不支持系统目录选择' : '打开系统目录选择窗口'}
-                              >
-                                {picking ? '选择中…' : '浏览…'}
-                              </button>
-                            </div>
-                          </div>
-                        )}
-                        <div className="mv-foot">
-                          <button type="button" className="archv-btn" onClick={() => setOpenMove(null)}>取消</button>
-                          <button type="button" className="archv-btn archv-go" disabled={busy !== null} onClick={() => doMove(it)}>
-                            {busy === it.sessionId && <span className="archv-spin" aria-hidden="true" />}确认移动
-                          </button>
-                        </div>
-                      </div>
-                    )}
                     {openTags === it.sessionId && (() => {
                       // T4 卡内标签编辑 sheet（mv-sheet 同型）：勾选即时全量
                       // /tags/set，乐观 + 回滚；死 id 行不渲染。底部「新建标签
@@ -2640,7 +2411,7 @@ function SessionPanel({ workspacesSvc }) {
 // menu via DOM: we watch for a [role="menu"] portalled to document.body whose
 // React fiber chain reaches a SessionNodeItem (i.e. it is a session menu), read
 // the session id (and current cwd) off that fiber, then clone an existing menu
-// item to append "移动会话" / "删除会话". This is intentionally a DOM shim and is
+// item to add the session actions. This is intentionally a DOM shim and is
 // fragile against DSH UI updates (class names / fiber shape / menu markup).
 const SIDEBAR_AUG_CSS = `
 .dsm-backdrop{position:fixed;inset:0;z-index:2147483600;background:rgba(0,0,0,.45);display:flex;align-items:center;justify-content:center;padding:16px}
@@ -2664,20 +2435,9 @@ const SIDEBAR_AUG_CSS = `
 .dsm-toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);z-index:2147483601;background:Canvas;color:CanvasText;border:1px solid color-mix(in srgb,CanvasText 25%,transparent);padding:9px 16px;border-radius:999px;font-size:12px;box-shadow:0 8px 24px rgb(0 0 0/.25);max-width:min(92vw,460px);cursor:pointer}
 .dsm-toast-long{border-radius:14px;text-align:left;line-height:18px}
 .dsm-toast-err{background:#4A1D1D;color:#FFD9D9;border:1px solid var(--dsw-alias-state-error-primary)}
-.dsm-sub{position:fixed;z-index:1100;box-sizing:border-box;min-width:190px;max-width:320px;padding:4px;display:flex;flex-direction:column;gap:0;background:var(--dsw-specific-menu);backdrop-filter:var(--dsw-menu-backdrop-filter,blur(40px) saturate(150%));border:1px solid var(--dsw-alias-border-inverted);border-radius:12px;box-shadow:var(--dsw-shadow-lv3)}
-.dsm-sub-loading,.dsm-sub-empty{font-size:12px;color:var(--dsw-alias-label-tertiary);padding:6px 10px}
-.dsm-sub-err{font-size:12px;color:var(--dsw-alias-state-error-primary);padding:6px 10px}
-.dsm-sub-item{display:flex;align-items:center;gap:8px;width:100%;min-height:36px;padding:6px 10px;border:none;border-radius:8px;background:transparent;cursor:pointer;font-size:13px;line-height:18px;color:var(--dsw-alias-label-primary);text-align:left}
-.dsm-sub-item:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover)}
-.dsm-sub-item:disabled{opacity:.5;cursor:default}
 .dsm-sub-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.dsm-sub-cur{font-size:11px;color:var(--dsw-alias-state-business-primary);flex:none;margin-left:8px}
 .dsm-dot{position:absolute;left:6px;top:50%;transform:translateY(-50%);width:8px;height:8px;border-radius:50%;box-sizing:border-box;cursor:pointer;pointer-events:auto;z-index:1}
 .dsm-dot-manual{background:var(--dsw-alias-state-business-primary)}
-.dsm-drag-source{opacity:.48}
-.dsm-drop-target{position:relative;background:color-mix(in srgb,var(--dsw-alias-state-business-primary) 10%,transparent)!important;outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:-2px;border-radius:8px}
-.dsm-drop-target::after{content:'移动到这里';position:absolute;right:8px;top:50%;transform:translateY(-50%);padding:1px 6px;border-radius:4px;background:var(--dsw-alias-state-business-primary);color:var(--dsw-alias-label-primary-foreground);font-size:10px;font-weight:600;line-height:16px;pointer-events:none}
-.dsm-drag-busy{cursor:progress!important}
 .dsm-trash{margin-top:18px;border-top:1px solid var(--dsw-alias-border-l2);padding-top:14px}
 .dsm-trash-h{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:8px}
 .dsm-trash-h h3{font-size:13px;font-weight:600;color:var(--dsw-alias-label-primary);margin:0}
@@ -2766,21 +2526,18 @@ function dsmToggleManual(id) {
   if (dsmRepaintDots) dsmRepaintDots()
 }
 
-// Recycle-bin membership (session ids currently in 回收站). The sidebar
-// status-dot installer uses this to hide trashed sessions so they don't show
-// up under DSH's "未分组" group. Loaded from the backend on a throttle and
-// updated optimistically when our own ⋯-menu deletes a session.
-let dsmTrashIds = null
-// issue #16：回收站按 cwd 的条数（host 随 sidebar-state 下发）。折叠分组下
-// 上游把 group.sessions 收回成空数组，展开计数只能靠它来扣掉插件会隐藏的行。
+let dsmDirectoryComplete = false
+let dsmVisible = new Set()
+let dsmProjectionVersion = 0
+let dsmRequest = 0
+let dsmPruneTrees = null
 let dsmTrashCountByCwd = null
-let dsmServerPurgedIds = new Set()
 let dsmAuthoritativeTitles = new Map()
 let dsmTrashTick = 0
 let dsmCapabilities = null
 // 血缘分层披露（issue #6）：服务端血缘分类 + 本地视图状态。
 // dsmLineage: id → { origin, parentSession, delegationDepth, empty }
-const dsmLineage = new Map()
+let dsmLineage = new Map()
 // v3.6.2：host 预热是否还在途（sidebar-state/sessions 的 warmPending 旗标）。
 // 在途 → 侧栏轮询从 32s 台阶收紧到每拍（4s），标题/血缘一补齐就浮现；
 // 完成瞬间（true→false）触发一次性回调（面板自动补刷新，见 dsmOnWarmDone）。
@@ -2794,30 +2551,6 @@ function dsmOnWarmDone(fn) {
   dsmWarmDoneHooks.add(fn)
   return () => dsmWarmDoneHooks.delete(fn)
 }
-// T2（3.7.0）：排队移动终局通知。已见集合只为本浏览器多 tab 即时去重；服务端
-// 保留到 ack（pop 式会被「没弹就关页面」丢通知），ack 失败无害、7 天 TTL 兜底。
-const DSM_KEY_SEEN_NOTICES = 'dsm-move-notices-seen-v1'
-let dsmSeenNotices = null
-function dsmLoadSeenNotices() {
-  if (dsmSeenNotices) return dsmSeenNotices
-  try { dsmSeenNotices = new Set(JSON.parse(localStorage.getItem(DSM_KEY_SEEN_NOTICES) || '[]').map(String)) } catch (e) { dsmSeenNotices = new Set() }
-  return dsmSeenNotices
-}
-function dsmSaveSeenNotices(set) {
-  try { localStorage.setItem(DSM_KEY_SEEN_NOTICES, JSON.stringify([...set].slice(-200))) } catch (e) {}
-}
-// 通知唯一出口：侧栏通道优先（页面级可见），面板 hook 兜底，都不可用时
-// console.warn——宁可吵，不可无声（copy-guard 锁住 moveNotices 只能走这里）。
-let dsmNotifySink = null
-const dsmNoticeHooks = new Set()
-function dsmNotify(text, kind) {
-  if (!text) return
-  if (dsmNotifySink && !sidebarAdapter.disabled) { try { dsmNotifySink(text, kind); return } catch (e) { /* fall through */ } }
-  let done = false
-  try { for (const fn of dsmNoticeHooks) { fn(text, kind); done = true } } catch (e) {}
-  if (!done) { try { console.warn('[dsh-sessions-manager] ' + text) } catch (e) {} }
-}
-function dsmOnNotice(fn) { dsmNoticeHooks.add(fn); return () => dsmNoticeHooks.delete(fn) }
 // 空白会话的侧栏显隐（3.8.1）：上游 sessionVisible() 只过滤「已知 blank 且非当前」
 // 的行；而服务端对没有投影缓存记录的冷会话按 `blank ?? false` 处理（未知 ⇒ 非空），
 // 这类行仍会被渲染出来。所以插件这层规则保留，只把「当前会话」排除在外——
@@ -2872,26 +2605,31 @@ function dsmActionCapability(name, legacy) {
   const source = dsmCapabilities && dsmCapabilities.actions
   return source ? (source[name] || (legacy && source[legacy]) || null) : null
 }
-async function dsmLoadTrashIds() {
+function applySidebarProjection(next, verified) {
+  dsmDirectoryComplete = verified && next.complete
+  dsmVisible = next.visible
+  dsmAuthoritativeTitles = next.titles
+  dsmLineage = next.lineage
+  ++dsmProjectionVersion
+  dsmPruneTrees?.(verified)
+  dsmRepaintDots?.()
+}
+function clearSidebarProjection() {
+  dsmTrashCountByCwd = null
+  applySidebarProjection({ visible: new Set(), titles: new Map(), lineage: new Map() }, false)
+}
+function dsmInvalidateSidebar() {
+  clearSidebarProjection()
+  return dsmLoadSidebar()
+}
+async function dsmLoadSidebar() {
+  const request = ++dsmRequest
   try {
     const r = await postJSON('/archived-sessions/sidebar-state', {})
-    dsmTrashIds = new Set(((r && r.trashedSessionIds) || []).map(String))
-    // issue #16：折叠分组的展开计数要用「组内总数 − 本组回收站条数」，
-    // 这份按 cwd 的统计由 host 计算后随同一响应下发（老 host 没有该字段 → null）。
-    dsmTrashCountByCwd = r && r.trashedCountByCwd && typeof r.trashedCountByCwd === 'object'
-      ? new Map(Object.entries(r.trashedCountByCwd).map(([k, v]) => [String(k), Number(v) || 0]))
-      : null
-    dsmServerPurgedIds = new Set(((r && r.purgedSessionIds) || []).map(String))
-    // 服务器已确认的乐观标记随即清除；未被确认的标记最多存活到下次刷新，
-    // 绝不永久压住后来同 id 的新会话。
-    for (const id of [...dsmPendingPurged]) {
-      if (dsmServerPurgedIds.has(id)) dsmPendingPurged.delete(id)
-    }
-    dsmAuthoritativeTitles = new Map(Object.entries((r && r.titles) || {}).map(([id, title]) => [String(id), String(title)]))
-    dsmLineage.clear()
-    for (const [id, info] of Object.entries((r && r.lineage) || {})) {
-      if (info && typeof info === 'object') dsmLineage.set(String(id), info)
-    }
+    if (request !== dsmRequest) return
+    const next = sidebarProjection(r)
+    dsmTrashCountByCwd = r.trashedCountByCwd ? new Map(Object.entries(r.trashedCountByCwd)) : null
+    applySidebarProjection(next, true)
     // v3.6.2：预热完成的瞬间广播一次（面板挂自动补刷新；侧栏靠节拍恢复 32s）。
     // T1：旧 host 无 refinePending 字段 → !!undefined===false，节拍/广播语义
     // 与 3.6.2 完全一致（新 client 绝不在旧 host 上疯轮询）。
@@ -2899,52 +2637,23 @@ async function dsmLoadTrashIds() {
     dsmWarmPending = !!(r && r.warmPending)
     dsmRefinePending = !!(r && r.refinePending)
     if (wasBusy && !(dsmWarmPending || dsmRefinePending)) { try { for (const fn of dsmWarmDoneHooks) fn() } catch (e) { /* hook 出错不断主流程 */ } }
-    // T2：投递计划（最多 2 条 + 省略句）——先同步写已见再弹（同浏览器第二个 tab
-    // 立刻看不到重复），ack 尽力清理（旧 host 无此路由 → 404 静默）。
-    {
-      const plan = noticeToastPlan(r && r.moveNotices, dsmLoadSeenNotices(), 2)
-      if (plan.ackIds.length) {
-        const seen = dsmLoadSeenNotices()
-        for (const id of plan.ackIds) seen.add(id)
-        dsmSaveSeenNotices(seen)
-        dsmNotify(plan.text, plan.kind)
-        postJSON('/archived-sessions/pending-moves/notices/ack', { ids: plan.ackIds }).catch(() => {})
-      }
-    }
     if (dsmRepaintDots) dsmRepaintDots()
   } catch (e) {
-    /* keep last known set */
+    if (request !== dsmRequest) return
+    clearSidebarProjection()
     // v3.6.2 C：失败不再等下一个 32s 台阶——2s 后快速重试一次（已有待重试则跳过）。
     if (dsmTrashRetryTimer == null) {
-      dsmTrashRetryTimer = setTimeout(() => { dsmTrashRetryTimer = null; dsmLoadTrashIds() }, 2000)
+      dsmTrashRetryTimer = setTimeout(() => { dsmTrashRetryTimer = null; dsmLoadSidebar() }, 2000)
       if (typeof dsmTrashRetryTimer.unref === 'function') dsmTrashRetryTimer.unref()
     }
   }
-  return dsmTrashIds
-}
-
-// Permanently-hidden set: sessions the user hard-purged from the 回收站. The
-// SERVER is the single source of truth: sidebar-state only reports tombstones
-// whose ids are NOT currently present, so a same-id session recreated later is
-// unhidden automatically (the tombstone must never permanently suppress a new
-// session). dsmPendingPurged only carries this tab's optimistic marks until
-// the next server fetch acks them — no localStorage persistence, so a stale
-// tombstone can never outlive its server record. (dsmServerPurgedIds is
-// declared with the trash-state group above.)
-const dsmPendingPurged = new Set()
-function dsmLoadPurged() {
-  return new Set([...dsmServerPurgedIds, ...dsmPendingPurged])
-}
-function dsmMarkPurged(ids) {
-  ids.forEach((id) => dsmPendingPurged.add(String(id)))
-  if (dsmRepaintDots) dsmRepaintDots()
 }
 
 // ---- Sidebar injection adapter (versioned, safe-degrading) ----------------
 // 每一处脆弱的 DOM / React fiber 识别都收敛到这个 adapter：识别规则集中、
 // 可版本化（上游改版时 bump version 并只改这里），并且**可安全降级**——
 // 识别连续落空说明上游内部结构变了，此时 adapter 自动停用全部注入，
-// 绝不把半残行为强加到官方侧栏上（拖拽 / 标题同步 / 状态圆点一并停用）。
+// 绝不把半残行为强加到官方侧栏上（标题同步 / 状态圆点一并停用）。
 const SIDEBAR_ADAPTER_VERSION = 3
 const SIDEBAR_ADAPTER_MAX_MISSES = 200
 
@@ -3057,8 +2766,6 @@ function installSidebarSessionMenuAug(ctx) {
   sidebarMenuAugInstalled = true
   const AUG = 'data-dsm-aug'
   let styleInjected = false
-  let activeSubClose = null
-  let hoverTimer = null
 
   // Walk the React fiber chain from the portalled menu element up to the
   // SessionNodeItem component, which carries `node.id` (the session id).
@@ -3071,7 +2778,7 @@ function installSidebarSessionMenuAug(ctx) {
     while (f && guard++ < 300) {
       const p = f.memoizedProps
       if (p && p.node && typeof p.node.id === 'string' && p.node.id) {
-        return { id: p.node.id, cwd: p.node.cwd || p.node.workspacePath || null }
+        return { id: p.node.id }
       }
       f = f.return
     }
@@ -3080,11 +2787,6 @@ function installSidebarSessionMenuAug(ctx) {
   const closeMenu = () => {
     try { document.dispatchEvent(new MouseEvent('mousedown', { bubbles: true })) } catch (e) {}
     try { document.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })) } catch (e) {}
-  }
-  const escapeHtml = (s) => {
-    const d = document.createElement('div')
-    d.textContent = s == null ? '' : String(s)
-    return d.innerHTML
   }
   const toast = (msg) => {
     const t = document.createElement('div')
@@ -3108,101 +2810,6 @@ function installSidebarSessionMenuAug(ctx) {
     document.head.appendChild(s)
     styleInjected = true
   }
-  const closeMoveSubmenu = () => {
-    if (activeSubClose) { const f = activeSubClose; activeSubClose = null; f() }
-  }
-  const openMoveSubmenu = (moveBtn, info) => {
-    ensureStyle()
-    closeMoveSubmenu()
-    const sub = document.createElement('div')
-    sub.className = 'dsm-sub'
-    sub.setAttribute('role', 'menu')
-    sub.setAttribute('data-dsm-sub', '')
-    sub.innerHTML = '<div class="dsm-sub-loading">加载工作区…</div>'
-    const r = moveBtn.getBoundingClientRect()
-    // Fixed-position card: once the async content renders it can be tall or
-    // wide enough to hang past the viewport edges, so re-clamp both anchors
-    // against the rendered size.
-    const placeSub = () => {
-      sub.style.top = Math.max(8, Math.min(Math.round(r.top - 4), window.innerHeight - sub.offsetHeight - 8)) + 'px'
-      sub.style.left = Math.max(8, Math.min(Math.round(r.right + 10), window.innerWidth - sub.offsetWidth - 8)) + 'px'
-    }
-    document.body.appendChild(sub)
-    placeSub()
-    const closeSub = () => {
-      activeSubClose = null
-      if (sub.parentNode) sub.remove()
-      document.removeEventListener('mousedown', onDocDown, true)
-      window.removeEventListener('blur', closeSub)
-    }
-    const onDocDown = (e) => {
-      if (sub.contains(e.target) || moveBtn.contains(e.target)) return
-      closeSub()
-    }
-    // Keep DSH's own outside-click handler from closing the parent menu while
-    // the pointer is over our submenu (it lives outside the portalled card).
-    sub.addEventListener('mousedown', (e) => e.stopPropagation())
-    // Hover bridging: moving from the trigger button across the 10px gap to
-    // the submenu must not dismiss it; entering the submenu cancels the
-    // pending close timer set on the button's mouseleave.
-    sub.addEventListener('mouseenter', () => { if (hoverTimer) { clearTimeout(hoverTimer); hoverTimer = null } })
-    sub.addEventListener('mouseleave', () => { hoverTimer = setTimeout(() => closeSub(), 160) })
-    setTimeout(() => document.addEventListener('mousedown', onDocDown, true), 0)
-    window.addEventListener('blur', closeSub)
-    activeSubClose = closeSub
-    Promise.all([
-      postJSON('/archived-sessions/workspaces', {}),
-      postJSON('/archived-sessions/sessions', {}),
-    ]).then(([ws, sess]) => {
-      const items = ws.items || []
-      const cur = (sess.items || []).find((x) => x.sessionId === info.id)
-      const curPath = cur ? cur.workspacePath : (info.cwd || null)
-      if (!items.length) { sub.innerHTML = '<div class="dsm-sub-empty">（暂无可用工作区）</div>'; placeSub(); return }
-      sub.innerHTML = ''
-      items.forEach((w) => {
-        const isCur = !!curPath && w.path === curPath
-        const b = document.createElement('button')
-        b.type = 'button'
-        b.className = 'dsm-sub-item'
-        b.setAttribute('role', 'menuitem')
-        b.disabled = isCur
-        const name = document.createElement('span')
-        name.className = 'dsm-sub-name'
-        name.textContent = w.title || pathName(w.path) || w.workspaceId
-        b.appendChild(name)
-        if (isCur) {
-          const c = document.createElement('span')
-          c.className = 'dsm-sub-cur'
-          c.textContent = '当前'
-          b.appendChild(c)
-        }
-        b.addEventListener('click', (e) => {
-          e.stopPropagation()
-          e.preventDefault()
-          closeSub()
-          closeMenu()
-          postActiveAware('/archived-sessions/move', { sessionId: info.id, targetPath: w.path })
-            .then((r) => {
-              // 会话被 DSH 打开（活跃/未关闭）时服务端只登记排队：磁盘与工作区分组都没动。
-              // 这条路径原先无条件报「移动成功」——2026-09-10 用户报的「说移动成功但还在
-              // 原工作区」就是这个。必须按服务端结果如实说明。
-              const label = w.title || pathName(w.path) || '目标工作区'
-              if (r && r.queued) {
-                toast(r.notes && r.notes.length ? r.notes.join(' ') : '会话正被 DSH 打开，已排队待移动；重启 DSH 后会自动完成（请先别打开它）。')
-                return
-              }
-              toast(r && r.already ? `已在「${label}」` : `已移到「${label}」`)
-            })
-            .catch((ee) => toast('移动失败：' + String((ee && ee.message) || ee)))
-        })
-        sub.appendChild(b)
-      })
-      placeSub()
-    }).catch((e) => {
-      sub.innerHTML = '<div class="dsm-sub-err">' + escapeHtml(String((e && e.message) || e)) + '</div>'
-      placeSub()
-    })
-  }
   const openDeleteConfirm = (id) => {
     ensureStyle()
     const backdrop = document.createElement('div')
@@ -3219,7 +2826,7 @@ function installSidebarSessionMenuAug(ctx) {
       close()
       postJSON('/archived-sessions/delete', { sessionId: id })
         .then(() => {
-          if (dsmTrashIds) dsmTrashIds.add(String(id))
+          dsmInvalidateSidebar()
           if (dsmRepaintDots) dsmRepaintDots()
           toast('已移入回收站')
         })
@@ -3236,71 +2843,18 @@ function installSidebarSessionMenuAug(ctx) {
   const contextMenuSvc = () => {
     try { return ctx && typeof ctx.get === 'function' ? ctx.get('contextMenus') : null } catch (e) { return null }
   }
-  // 移动会话的子菜单要工作区清单。0.2.2-rc.3 起的 registry 给每条贡献的 resolve 定了
-  // 预算（Config.resolutionTimeoutMs 默认 1000ms；rc.5 复核同一份 client 产物，
-  // 预算未变）：超时按失败处理，菜单项会直接
-  // 消失并弹一条失败提示。所以 resolve 一律**同步**只读缓存，绝不在里面等网络：
-  // 缓存空就返回一个 disabled 项，同时在后台预热，下次打开菜单即可用。
-  // 收藏状态搭同一份快照：/archived-sessions/sessions 的每一项已由 host 注解
-  // `starred`（src/index.js allSessionItems），所以 ⋯ 菜单的「收藏 / 取消收藏」
-  // 既不需要新路由，也不需要异步 resolve（rc.3 的 1s 预算）。
-  let menuSnapshot = { at: 0, workspaces: [], sessionPath: new Map(), starred: new Set() }
-  let menuSnapshotLoading = null
-  const MENU_SNAPSHOT_TTL = 30000
-  // 本地刚改过星标的会话：菜单快照的刷新请求可能早于这次写入发出、晚于它返回，
-  // 直接把服务端的旧状态盖回来，刚点的「收藏」就会当场变回原文案。这里按时间
-  // 兜一层：窗口内以本地为准，过期条目在下次构建快照时顺手清掉。
-  const starLocal = new Map()
-  // 与 MENU_SNAPSHOT_TTL 一致：超过这个时长的写入不算「刚点过」，交回服务端真值。
-  const STAR_LOCAL_TTL = 30000
-  // 收藏改完立刻回写快照：同一次会话里 TTL 内再开菜单很常见，文案不能等下次刷新。
-  const setStarSnapshot = (id, starred) => {
-    const next = new Set(menuSnapshot.starred)
-    if (starred) next.add(id)
-    else next.delete(id)
-    starLocal.set(id, { starred, at: Date.now() })
-    menuSnapshot = { ...menuSnapshot, starred: next }
-  }
-  const refreshMenuSnapshot = () => {
-    if (menuSnapshotLoading) return menuSnapshotLoading
-    menuSnapshotLoading = (async () => {
-      try {
-        const [ws, sess] = await Promise.all([
-          postJSON('/archived-sessions/workspaces', {}),
-          postJSON('/archived-sessions/sessions', {}),
-        ])
-        const sessionPath = new Map()
-        const serverStarred = []
-        for (const item of (sess && sess.items) || []) {
-          if (!item || item.sessionId == null) continue
-          const id = String(item.sessionId)
-          if (typeof item.workspacePath === 'string') sessionPath.set(id, item.workspacePath)
-          if (item.starred === true) serverStarred.push(id)
-        }
-        // 在途刷新带来的可能是写入前的旧状态：本地最近写过的会话以本地为准。
-        const now = Date.now()
-        const { starred, expired } = overlayStarred(serverStarred, starLocal, now, STAR_LOCAL_TTL)
-        for (const id of expired) starLocal.delete(id)
-        menuSnapshot = { at: now, workspaces: (ws && ws.items) || [], sessionPath, starred }
-      } catch (e) {
-        // 保留上一份快照：宁可列稍旧的工作区，也不要让「移动会话」整项消失。
-      } finally {
-        menuSnapshotLoading = null
-      }
-      return menuSnapshot
-    })()
-    return menuSnapshotLoading
-  }
-  const warmMenuSnapshot = () => {
-    if (menuSnapshotLoading) return
-    if (Date.now() - menuSnapshot.at < MENU_SNAPSHOT_TTL) return
-    refreshMenuSnapshot().catch(() => {})
-  }
   // 0.2.2-rc.3 起的 registry 对同 (target, id) 的重复注册**直接抛错**（rc.5 未变），
   // 所以本函数
   // 只能成功进入一次：一次性置位把这个入口变成幂等的（install 自身还有
   // sidebarMenuAugInstalled 兜底，插件卸载时 ctx.effect 会跑注销函数）。
   let dataMenusRegistered = false
+  const readStar = (id) => readMenuStar(id, postJSON)
+  const setStar = async (id, next) => {
+    try {
+      await postJSON('/archived-sessions/star/set', { sessionId: id, starred: next })
+      toast(next ? '已收藏' : '已取消收藏')
+    } catch (e) { toast('收藏失败：' + String(e?.message || e)) }
+  }
   const registerDataMenus = (svc) => {
     if (dataMenusRegistered) return
     // 单条注册失败（例如旧实例还没注销导致的重复注册）不该拖垮其余菜单项：逐条兜住，
@@ -3309,123 +2863,51 @@ function installSidebarSessionMenuAug(ctx) {
       try { ctx.effect(make, label) } catch (e) { /* 这一条不出现，其余照旧 */ }
     }
     // 官方会话项 order：pin 100 / rename 200 / fork 300 / 复制 ID 450 / 归档 600
-    // （归档带 afterContent，渲染在同级 footer）。标记未读排最前；移动与删除
-    // 同样走 afterContent，按「归档 → 移动 → 删除」的危险度递增顺序排在后面。
+    // 标记未读排最前；删除在归档之后。
     registerOne(() => svc.register({
       id: 'dsm.mark-unread',
       target: 'session',
       order: 50,
       resolve: ({ sessionId }) => {
         const id = String(sessionId)
+        if (!dsmVisible.has(id)) return []
         const marked = dsmLoadManual().has(id)
         return [{
           id: 'toggle',
           label: marked ? '标记已读' : '标记未读',
-          run: () => { dsmToggleManual(id) },
+          run: () => { if (dsmVisible.has(id)) dsmToggleManual(id) },
         }]
       },
     }), 'dsm: mark unread menu')
     // 收藏：会话级状态开关，排主组末尾（复制 ID 450 / 在应用中打开 500 之后、
-    // 归档 600 起的 footer 之前），不与「移动/删除」这类危险动作混排。
+    // 归档 600 起的 footer 之前），不与「删除」这类危险动作混排。
     const starMenuItem = (id, starred) => ({
       id: 'star',
       label: starMenuLabel(starred),
       icon: { key: starMenuIconKey(starred) },
-      // 乐观更新 + 失败回滚，与设置面板 toggleStar 同一套契约。失败自己报，
-      // 不依赖宿主的失败文案（菜单项文案已回滚成原值，不报就是静默失败）。
-      run: async () => {
-        // 以「用户看到的那一面」为准：宿主只在 observe 通知时重解析文案，快照在
-        // 菜单开着的这几百毫秒里被刷新的话，重读值会与文案相反（点「收藏会话」
-        // 却把收藏取消了）。resolve 时读到的 starred 才是菜单文案的来源。
-        const next = !starred
-        setStarSnapshot(id, next)
-        try {
-          await postJSON('/archived-sessions/star/set', { sessionId: id, starred: next })
-          toast(next ? '已收藏' : '已取消收藏')
-        } catch (e) {
-          setStarSnapshot(id, !next)
-          toast('收藏失败：' + String((e && e.message) || e))
-        }
-      },
+      run: () => setStar(id, !starred),
     })
-    // 同步 resolve 读快照里的布尔。唯一的例外是「快照从没拉成功过」：那时同步读会把
-    // 已收藏的会话显示成「收藏会话」，点下去只落一次重复收藏 —— 这种冷启动等一次往返
-    // 换准确文案（宿主给异步 resolve 的预算是 1 秒）。
     registerOne(() => svc.register({
       id: 'dsm.star',
       target: 'session',
       order: 550,
-      resolve: ({ sessionId }) => {
-        const id = String(sessionId)
-        if (!menuSnapshot.at) {
-          return refreshMenuSnapshot().then(() => [starMenuItem(id, menuSnapshot.starred.has(id))])
-        }
-        warmMenuSnapshot() // 过期时后台补齐，下一次打开就是真状态
-        return [starMenuItem(id, menuSnapshot.starred.has(id))]
+      resolve: async ({ sessionId }) => {
+        const starred = await readStar(sessionId)
+        return starred === null
+          ? [{ id: 'star', label: '收藏状态不可用', disabled: true }]
+          : [starMenuItem(sessionId, starred)]
       },
     }), 'dsm: star session menu')
-    registerOne(() => svc.register({
-      id: 'dsm.move-session',
-      target: 'session',
-      order: 700,
-      // 同步 resolve（不返回 Promise）：rc.3 对异步 resolve 有 1s 预算，超时算失败。
-      resolve: ({ sessionId }) => {
-        const id = String(sessionId)
-        const disabled = (reason) => [{
-          id: 'move',
-          label: '移动会话',
-          afterContent: true,
-          disabled: true,
-          ...(reason ? { failureLabel: reason } : {}),
-        }]
-        const cap = dsmActionCapability('relocateSession') || dsmActionCapability('move')
-        if (!cap || !cap.available) return disabled(cap && cap.reason)
-        const snap = menuSnapshot
-        // 快照还没就绪：同步返回 disabled，后台去拿；下一次打开菜单就是完整子菜单。
-        if (!snap.workspaces.length) { warmMenuSnapshot(); return disabled() }
-        // 过期但非空：先用手上这份（工作区很少变），后台刷新供下一次使用。
-        if (Date.now() - snap.at >= MENU_SNAPSHOT_TTL) warmMenuSnapshot()
-        const curPath = snap.sessionPath.get(id) || null
-        return [{
-          id: 'move',
-          label: '移动会话',
-          afterContent: true,
-          children: snap.workspaces.map((w) => {
-            const name = w.title || pathName(w.path) || w.workspaceId
-            const isCur = !!curPath && w.path === curPath
-            return {
-              id: 'ws:' + String(w.path),
-              label: isCur ? name + '（当前）' : name,
-              disabled: isCur,
-              failureLabel: '移动失败',
-              run: async () => {
-                const r = await postActiveAware('/archived-sessions/move', { sessionId: id, targetPath: w.path })
-                // 移动成功后会话归属变了：让下一次打开菜单重新取快照，否则「（当前）」
-                // 仍标在旧工作区上。
-                menuSnapshot = { ...menuSnapshot, at: 0 }
-                // 会话被 DSH 打开时服务端只登记排队：磁盘与工作区分组都没动，
-                // 绝不能报「已移动」（issue #18 的教训位）。
-                if (r && r.queued) {
-                  toast(r.notes && r.notes.length ? r.notes.join(' ') : '会话正被 DSH 打开，已排队待移动；重启 DSH 后会自动完成（请先别打开它）。')
-                  return
-                }
-                toast(r && r.already ? `已在「${name}」` : `已移到「${name}」`)
-              },
-            }
-          }),
-        }]
-      },
-    }), 'dsm: move session menu')
     registerOne(() => svc.register({
       id: 'dsm.delete-session',
       target: 'session',
       order: 800,
-      resolve: ({ sessionId }) => [{
+      resolve: ({ sessionId }) => !dsmVisible.has(sessionId) ? [] : [{
         id: 'delete',
         label: '删除会话',
         afterContent: true,
         danger: true,
-        run: () => { openDeleteConfirm(String(sessionId)) },
+        run: () => { if (dsmVisible.has(sessionId)) openDeleteConfirm(sessionId) },
       }],
     }), 'dsm: delete session menu')
     // 幂等标志放在全部注册之后：中途抛错（例如旧实例还没注销导致的重复注册）
@@ -3461,15 +2943,11 @@ function installSidebarSessionMenuAug(ctx) {
     if (!svc || typeof svc.register !== 'function' || typeof ctx.effect !== 'function') return false
     try { registerDataMenus(svc) } catch (e) { return false }
     registerStarMenuIcons()
-    // 预热门控：第一次打开 ⋯ 菜单就能直接拿到工作区子菜单，不必等一次往返。
-    warmMenuSnapshot()
     dsmReportMenuMode('contextMenus')
     return true
   }
 
   const augmentMenu = (menuEl, info) => {
-    // 老宿主（0.1.7–0.2.1）没有快照订阅：每次装菜单顺手预热，下次打开才是新状态。
-    warmMenuSnapshot()
     if (menuEl.querySelector('[' + AUG + ']')) return
     const viewport = menuEl.querySelector('[role="presentation"]') || menuEl.firstElementChild
     if (!viewport) return
@@ -3478,7 +2956,6 @@ function installSidebarSessionMenuAug(ctx) {
     const protoWrap = proto.parentElement
     const protoCls = proto.className
     const protoWrapCls = protoWrap ? protoWrap.className : ''
-    const ICON_MOVE = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 11v4"/><path d="M10 13l2 2 2-2"/></svg>'
     const ICON_DEL = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M6 7l1 13a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1l1-13"/><path d="M9 7V4h6v3"/></svg>'
     const ICON_UNREAD = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3" fill="currentColor" stroke="none"/></svg>'
     const ICON_STAR = (on) => '<svg width="16" height="16" viewBox="0 0 24 24" fill="' + (on ? 'currentColor' : 'none') + '" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="' + STAR_PATH + '"/></svg>'
@@ -3505,65 +2982,39 @@ function installSidebarSessionMenuAug(ctx) {
       wrap.appendChild(btn)
       return { wrap, btn }
     }
-    const starredNow = menuSnapshot.starred.has(String(info.id))
-    const star = mk(starMenuLabel(starredNow), ICON_STAR(starredNow), false)
-    const move = mk('移动会话', ICON_MOVE, false)
+    const star = mk('正在读取收藏状态…', '', false)
+    star.btn.disabled = true
     const del = mk('删除会话', ICON_DEL, true)
     const mark = mk(dsmLoadManual().has(info.id) ? '标记已读' : '标记未读', ICON_UNREAD, false)
-    if (starredNow && star.btn.firstChild) star.btn.firstChild.style.color = 'var(--dsw-alias-state-business-primary)'
-    const moveCapability = dsmActionCapability('relocateSession') || dsmActionCapability('move')
-    if (!moveCapability || !moveCapability.available) {
-      move.btn.disabled = true
-      move.btn.title = (moveCapability && moveCapability.reason) || '正在检查当前版本的移动能力'
-    }
+    readStar(info.id).then((starred) => {
+      if (!star.btn.isConnected || sessionInfoFromMenu(menuEl)?.id !== info.id) return
+      star.btn.lastElementChild.textContent = starred === null ? '收藏状态不可用' : starMenuLabel(starred)
+      if (starred === null) return
+      star.btn.firstElementChild.innerHTML = ICON_STAR(starred)
+      star.btn.disabled = false
+      star.btn.addEventListener('click', (e) => {
+        e.stopPropagation(); e.preventDefault()
+        if (sessionInfoFromMenu(menuEl)?.id !== info.id) return
+        closeMenu(); setStar(info.id, !starred)
+      })
+    })
     if (mark.btn.firstChild) mark.btn.firstChild.style.color = 'var(--dsw-alias-state-business-primary)'
-    const chev = document.createElement('span')
-    chev.style.cssText = 'margin-left:auto;flex:none;color:var(--dsw-alias-label-tertiary);font-size:14px;line-height:1'
-    chev.textContent = '›'
-    move.btn.appendChild(chev)
-    move.btn.addEventListener('mouseenter', () => {
-      if (!document.querySelector('[data-dsm-sub]')) openMoveSubmenu(move.btn, info)
-    })
-    move.btn.addEventListener('mouseleave', () => {
-      hoverTimer = setTimeout(() => closeMoveSubmenu(), 160)
-    })
-    move.btn.addEventListener('click', (e) => { e.stopPropagation(); e.preventDefault() })
     del.btn.addEventListener('click', (e) => {
       e.stopPropagation()
       e.preventDefault()
-      closeMoveSubmenu()
-      openDeleteConfirm(info.id)
+      if (dsmVisible.has(info.id)) openDeleteConfirm(info.id)
     })
     mark.btn.addEventListener('click', (e) => {
       e.stopPropagation()
       e.preventDefault()
-      closeMoveSubmenu()
-      dsmToggleManual(info.id)
+      if (dsmVisible.has(info.id)) dsmToggleManual(info.id)
       closeMenu()
     })
-    star.btn.addEventListener('click', (e) => {
-      e.stopPropagation()
-      e.preventDefault()
-      const id = info.id
-      // 用建这一行时的状态（文案就是照它写的）：菜单开着期间快照可能被刷新，
-      // 重读值会与用户看到的「收藏 / 取消收藏」相反。
-      const next = !starredNow
-      closeMoveSubmenu()
-      closeMenu()
-      setStarSnapshot(id, next)
-      postJSON('/archived-sessions/star/set', { sessionId: id, starred: next })
-        .then(() => toast(next ? '已收藏' : '已取消收藏'))
-        .catch((err) => {
-          setStarSnapshot(id, !next)
-          toast('收藏失败：' + String((err && err.message) || err))
-        })
-    })
-    viewport.appendChild(move.wrap)
-    viewport.appendChild(del.wrap)
+    if (dsmVisible.has(info.id)) viewport.appendChild(del.wrap)
     // 标记未读 goes to the very top of the menu (above DSH's native items).
-    viewport.insertBefore(mark.wrap, viewport.firstElementChild)
+    if (dsmVisible.has(info.id)) viewport.insertBefore(mark.wrap, viewport.firstElementChild)
     // 收藏紧跟「标记未读」：两者都是会话级状态开关，不该沉到 footer。
-    viewport.insertBefore(star.wrap, mark.wrap.nextSibling)
+    viewport.insertBefore(star.wrap, mark.wrap.nextSibling || viewport.firstElementChild)
     // DSH's portalled Menu clamped its position using the height it measured
     // before this shim injected rows, so the grown card can hang past the
     // viewport bottom and cover the sidebar foot. Reuse the host's own
@@ -3573,10 +3024,7 @@ function installSidebarSessionMenuAug(ctx) {
 
   // 0.2.2+ 优先走官方数据注册。拿不到服务时按旧版 DOM 注入，并在服务稍后
   // 出现时切过去 —— 插件 apply 可能早于 contextMenus 注册完成。
-  // 星标文案读同一份菜单快照：DOM 路径也要预热，否则老外壳上第一次打开 ⋯ 菜单，
-  // 已收藏的会话会先显示成「收藏会话」。
-  warmMenuSnapshot()
-  if (activateDataMenus()) return
+  if (activateDataMenus()) return () => { sidebarMenuAugInstalled = false }
   dsmReportMenuMode('dom')
 
   const seen = new WeakSet()
@@ -3597,8 +3045,6 @@ function installSidebarSessionMenuAug(ctx) {
     sidebarMenuAugInstalled = false
     try { obs.disconnect() } catch (e) {}
     if (switchTimer) { clearInterval(switchTimer); switchTimer = null }
-    if (activeSubClose) { try { activeSubClose() } catch (e) {} activeSubClose = null }
-    if (hoverTimer) { clearTimeout(hoverTimer); hoverTimer = null }
     try { document.querySelectorAll('[' + AUG + '-wrap]').forEach((el) => el.remove()) } catch (e) {}
     try { document.querySelectorAll('[' + AUG + ']').forEach((el) => el.remove()) } catch (e) {}
   }
@@ -3685,7 +3131,10 @@ function installSidebarStatusDots() {
     document.head.appendChild(s)
   }
   const rowNode = (row) => sidebarAdapter.recognize(row).node
-  const rowId = (row) => { const node = rowNode(row); return node ? node.id : null }
+  const rowId = (row) => {
+    const key = row.getAttribute('data-row-key')
+    return key ? (key.startsWith('session:') ? key.slice(8) : null) : rowNode(row)?.id
+  }
   let curActive = null
   const activeRowId = () => {
     const sel = document.querySelector('[role="treeitem"][aria-selected="true"]')
@@ -3791,11 +3240,10 @@ function installSidebarStatusDots() {
     }
     return null
   }
-  function dsmSyncEmptyGroups(purgedNow, activeId) {
+  function dsmSyncEmptyGroups(activeId) {
     let rows = null
     try { rows = document.querySelectorAll('[role="treeitem"][data-row-key^="workspace:"]') } catch (e) { return }
     if (!rows || !rows.length) return
-    const purged = purgedNow instanceof Set ? purgedNow : new Set()
     // 被插件藏起来的 id 集合只在真的需要判定时建一次（绝大多数帧用不到）。
     // 3.8.1：空白行里**当前会话那一条不藏**（与上游 sessionVisible 同口径），
     // 所以它也不能进这份"会被扣掉"的集合——否则活会话数被扣成 0，整组消失。
@@ -3803,8 +3251,6 @@ function installSidebarStatusDots() {
     const hiddenIdSet = () => {
       if (hiddenIds) return hiddenIds
       hiddenIds = new Set()
-      if (dsmTrashIds) for (const id of dsmTrashIds) hiddenIds.add(id)
-      for (const id of purged) hiddenIds.add(id)
       for (const [id, info] of dsmLineage.entries()) {
         if (!info || !info.empty) continue
         if (activeId && id === activeId) continue
@@ -3845,8 +3291,9 @@ function installSidebarStatusDots() {
         // 当前会话就在本组时绝不藏（见 shouldHideEmptyGroup）：上游只渲染「当前会话」
         // 那一条 blank 行，插件又把 blank 行一律隐藏，于是组内可见数为 0；
         // 若照旧按 aliveSessionCount 判空，会把用户正在用的工作区连标题和「+」一起藏掉。
+        if (!dsmDirectoryComplete) { setGroupHidden(scope, false); return }
         setGroupHidden(scope, shouldHideEmptyGroup(
-          aliveSessionCount(sessions, hiddenIdSet()),
+          aliveSessionCount(sessions, { has: id => (dsmDirectoryComplete && !dsmVisible.has(id)) || hiddenIdSet().has(id) }),
           group !== null && group.containsCurrent === true,
         ))
       } catch (e) { /* 单组失败不影响其它组 */ }
@@ -3874,7 +3321,7 @@ function installSidebarStatusDots() {
   // 签名只看「便宜且能反映变化」的量：本组已渲染可见会话行（数量 + 首尾 id）、
   // 按钮自身文案与显隐、三个集合的大小。流式输出时 paint 每帧都跑，但侧栏结构
   // 绝大多数帧没变 —— 命中签名就直接跳过 fiber 走链（F4）。
-  const overflowSignature = (scope, btn, purgedNow) => {
+  const overflowSignature = (scope, btn) => {
     let n = 0
     let firstKey = ''
     let lastKey = ''
@@ -3886,9 +3333,9 @@ function installSidebarStatusDots() {
       lastKey = k
     }
     return n + '|' + firstKey + '|' + lastKey + '|' + (btn.textContent || '') + '|' + (btn.style.display || '') +
-      '|' + (dsmTrashIds ? dsmTrashIds.size : -1) + '|' + purgedNow.size + '|' + dsmLineage.size
+      '|' + dsmProjectionVersion
   }
-  function dsmSyncOverflowLabels(purgedNow, activeId) {
+  function dsmSyncOverflowLabels(activeId) {
     let buttons = null
     try { buttons = document.querySelectorAll('[data-row-key^="overflow:"]') } catch (e) { return }
     if (!buttons || !buttons.length) return
@@ -3899,7 +3346,13 @@ function installSidebarStatusDots() {
         // 不再做全文档属性前缀扫描。
         const scope = btn.parentElement
         if (!scope || !scope.children) return
-        const sig = overflowSignature(scope, btn, purgedNow)
+        if (!dsmDirectoryComplete) {
+          if (btn.hasAttribute(DSM_OVERFLOW_BASE) && btn.textContent === btn.getAttribute(DSM_OVERFLOW_WRITE)) restoreOverflowButton(btn)
+          else setOverflowHidden(btn, false)
+          btn.removeAttribute(DSM_OVERFLOW_BASE); btn.removeAttribute(DSM_OVERFLOW_WRITE)
+          OVERFLOW_SIGS.delete(btn); return
+        }
+        const sig = overflowSignature(scope, btn)
         if (OVERFLOW_SIGS.get(btn) === sig) return
         const key = (btn.getAttribute('data-row-key') || '').slice('overflow:'.length)
         // 工作区标题行：先按直接子节点找；上游 0.2.1-rc.2 把它也包进 wrapper 时
@@ -3919,7 +3372,7 @@ function installSidebarStatusDots() {
         if (!nodes) {
           // 数据层不可用：还原成上游原文案并放开按钮，绝不猜数字。
           restoreOverflowButton(btn)
-          OVERFLOW_SIGS.set(btn, overflowSignature(scope, btn, purgedNow))
+          OVERFLOW_SIGS.set(btn, overflowSignature(scope, btn))
           return
         }
         // 分组折叠时上游把 `sessions` 收回成空数组（`expanded ? [...].map(...) : []`），
@@ -3941,7 +3394,7 @@ function installSidebarStatusDots() {
           if (!node || node.blank) continue
           const id = node.id != null ? String(node.id) : ''
           if (!id) continue
-          if ((dsmTrashIds && dsmTrashIds.has(id)) || purgedNow.has(id)) continue
+          if (!dsmVisible.has(id)) continue
           const li = dsmLineage.get(id)
           if (li && li.empty && id !== activeId) continue
           ids.add(id)
@@ -3961,12 +3414,12 @@ function installSidebarStatusDots() {
         // 继续走下面的计数分支，否则展开按钮永远得不到校准。
         if (!nodes.length && !collapsed) {
           restoreOverflowButton(btn)
-          OVERFLOW_SIGS.set(btn, overflowSignature(scope, btn, purgedNow))
+          OVERFLOW_SIGS.set(btn, overflowSignature(scope, btn))
           return
         }
         if (!ids.size && rendered.length) {
           restoreOverflowButton(btn)
-          OVERFLOW_SIGS.set(btn, overflowSignature(scope, btn, purgedNow))
+          OVERFLOW_SIGS.set(btn, overflowSignature(scope, btn))
           return
         }
         // 折叠态：上游把 `group.sessions` 收回成空数组，而展开按钮正是这时候
@@ -3986,18 +3439,18 @@ function installSidebarStatusDots() {
           if (visibleTotal == null) {
             // 老 host / 拿不到 cwd：不猜数字，保持上游原文案。
             restoreOverflowButton(btn)
-            OVERFLOW_SIGS.set(btn, overflowSignature(scope, btn, purgedNow))
+            OVERFLOW_SIGS.set(btn, overflowSignature(scope, btn))
             return
           }
           const more = remainingRows(visibleTotal, 0)
           applyOverflowPlan(btn, more, '折叠 总数 ' + groupCount + ' / 回收站 ' + trashInGroup)
-          OVERFLOW_SIGS.set(btn, overflowSignature(scope, btn, purgedNow))
+          OVERFLOW_SIGS.set(btn, overflowSignature(scope, btn))
           return
         }
         const renderedVisible = countRenderedVisible(rendered, ids)
         const more = remainingRows(ids.size, renderedVisible)
         applyOverflowPlan(btn, more, '可见 ' + ids.size + ' / 已渲染 ' + renderedVisible)
-        OVERFLOW_SIGS.set(btn, overflowSignature(scope, btn, purgedNow))
+        OVERFLOW_SIGS.set(btn, overflowSignature(scope, btn))
       })
     } catch (e) {
       // 非关键路径：失败就保持上游原样，不影响本次 paint 的其它注入（F5）。
@@ -4063,13 +3516,12 @@ function installSidebarStatusDots() {
     }
     curActive = activeId
     // 每次 paint 只聚合一次：父会话 id → 子代理数（O(n)，避免每行重算）。
-    const purgedNow = dsmLoadPurged()
     const kidsByParent = (() => {
       const m = new Map()
       for (const [id, info] of dsmLineage.entries()) {
         if (info.origin !== 'subagent' || !info.parentSession) continue
         // 已进回收站 / 已彻底删除的子代理不计数：否则删掉了徽标数字还挂着。
-        if ((dsmTrashIds && dsmTrashIds.has(id)) || purgedNow.has(id)) continue
+        if (!dsmVisible.has(id)) continue
         m.set(info.parentSession, (m.get(info.parentSession) || 0) + 1)
       }
       return m
@@ -4084,20 +3536,35 @@ function installSidebarStatusDots() {
     })
     rows.forEach((row) => {
       const id = rowId(row)
-      if (!id) return
+      const priorTitle = titleBaselines.get(row)
+      if (priorTitle && (priorTitle.id !== id || !dsmAuthoritativeTitles.has(id))) {
+        if (priorTitle.el && priorTitle.el.textContent === priorTitle.text && priorTitle.original !== undefined) {
+          const node = rowNode(row)
+          priorTitle.el.textContent = priorTitle.id === id ? priorTitle.original : (node?.id === id ? node.title || '' : '')
+        }
+        titleBaselines.delete(row)
+      }
       // Trashed sessions belong in 回收站, not the sidebar (DSH would group
       // them under "未分组"). Hide the row entirely and skip its dot. So do
       // hard-purged sessions — they're gone for good and must never resurface
       // (otherwise DSH re-renders the orphan under a "未分组" group).
-      const purged = purgedNow
-      if ((dsmTrashIds && dsmTrashIds.has(id)) || purged.has(id)) {
-        if (row.style.display !== 'none') row.style.display = 'none'
-        // issue #16：标记「这一行是插件隐藏的」，供展开计数扣减使用（数据层
-        // 拿不到 group.sessions 时也能按 DOM 兜底统计）。属性不进 observer 的
-        // attributeFilter，不会自触发重绘。
-        if (row.getAttribute(DSM_HIDDEN_ATTR) !== 'trash') row.setAttribute(DSM_HIDDEN_ATTR, 'trash')
-        const d = row.querySelector('[' + DOT + ']'); if (d) d.remove()
-        dsmDropSubList(row, id)
+      if (!dsmVisible.has(id)) {
+        titleBaselines.delete(row)
+        row.classList.remove('dsm-row-open', 'dsm-row-active', 'dsm-row-sub')
+        for (const el of row.querySelectorAll('[data-dsm-kids],[data-dsm-tag]')) el.remove()
+        if (id && dsmDirectoryComplete) {
+          if (row.style.display !== 'none') row.style.display = 'none'
+          if (row.getAttribute(DSM_HIDDEN_ATTR) !== 'unavailable') row.setAttribute(DSM_HIDDEN_ATTR, 'unavailable')
+        } else if (row.hasAttribute(DSM_HIDDEN_ATTR)) {
+          row.style.display = ''; row.removeAttribute(DSM_HIDDEN_ATTR)
+        }
+        const d = row.querySelector('[' + DOT + ']')
+        if (d) d.remove()
+        if (row.hasAttribute('data-dsm-pos')) {
+          const native = row.querySelector('[data-state]'); if (native?.style.display === 'none') native.style.display = ''
+          row.removeAttribute('data-dsm-pos')
+        }
+        if (id) dsmDropSubList(row, id)
         return
       }
       // ---- 血缘分层披露（issue #6）--------------------------------------
@@ -4177,51 +3644,12 @@ function installSidebarStatusDots() {
         const staleFork = row.querySelector('[data-dsm-tag="fork"]')
         if (staleFork) staleFork.remove()
       }
-      if (!isEmpty && !isSub) {
-        const kids = kidsByParent.get(id)
-        const existingKids = row.querySelector('[data-dsm-kids]')
-        const open = dsmSubsOpen.has(id)
-        // 徽标 DOM 随血缘常驻，显隐交给 CSS（选中 / 悬停 / 键盘聚焦）。已
-        // 展开的父行加 dsm-row-open 让徽标常驻可见——否则切走之后就再也
-        // 收不回来了。隐藏状态不占位：标题拿全宽，悬停才让位给徽标。
-        row.classList.toggle('dsm-row-open', open)
-        if (kids) {
-          const text = (open ? '▾ ' : '▸ ') + kids + ' 子代理'
-          let badge = existingKids
-          if (!badge) {
-            badge = document.createElement('button')
-            badge.type = 'button'
-            badge.dataset.dsmKids = ''
-            badge.className = 'dsm-kids-badge'
-            badge.addEventListener('click', (e) => {
-              e.stopPropagation(); e.preventDefault()
-              dsmToggleSubs(badge)
-            })
-            row.appendChild(badge)
-          }
-          // 父会话 id 存 dataset、每次 paint 刷新：React 复用行 DOM 时旧闭包
-          // 里的 id 可能已过期，点击时读 dataset 才不会切错父会话。
-          if (badge.dataset.dsmParentId !== id) badge.dataset.dsmParentId = id
-          // 同值赋值会替换文本节点、触发 observer——只在变化时写。
-          if (badge.textContent !== text) badge.textContent = text
-          const label = (open ? '收起' : '展开') + '该会话的 ' + kids + ' 个子代理'
-          if (badge.getAttribute('aria-label') !== label) {
-            badge.setAttribute('aria-label', label)
-            badge.title = label
-          }
-          if (badge.getAttribute('aria-expanded') !== String(open)) badge.setAttribute('aria-expanded', String(open))
-          if (open) dsmSyncSubList(row, id)
-          else dsmDropSubList(row, id)
-        } else {
-          // 没有子代理：徽标与可能残留的子代理容器一并摘掉。
-          if (existingKids) existingKids.remove()
-          dsmDropSubList(row, id)
-        }
-      } else {
-        row.classList.remove('dsm-row-open')
-        const staleKids = row.querySelector('[data-dsm-kids]')
-        if (staleKids) staleKids.remove()
-      }
+      const kids = (!isEmpty && !isSub && kidsByParent.get(id)) || 0
+      const open = kids > 0 && dsmSubsOpen.has(id)
+      row.classList.toggle('dsm-row-open', open)
+      syncChildBadge(row, id, kids, open, dsmToggleSubs)
+      if (open) dsmSyncSubList(row, id)
+      else dsmDropSubList(row, id)
       // DSH's cold list baseline can expose a stale header title until the
       // Session is opened. Paint the latest log-folded title from the host
       // authority without materializing the Session or changing its log.
@@ -4247,8 +3675,9 @@ function installSidebarStatusDots() {
               authoritative: authoritativeTitle || '',
             })
             if (d) {
+              const original = base?.el === titleEl && base.text === titleEl.textContent && base.original !== undefined ? base.original : titleEl.textContent
               if (d.changed && titleEl.textContent !== d.text) titleEl.textContent = d.text
-              titleBaselines.set(row, { id, text: d.nextBaseline.text, authoritative: d.nextBaseline.authoritative })
+              titleBaselines.set(row, { el: titleEl, original, id, text: d.nextBaseline.text, authoritative: d.nextBaseline.authoritative })
             }
           }
         }
@@ -4281,9 +3710,9 @@ function installSidebarStatusDots() {
         if (sd && sd.style.display === 'none') sd.style.display = ''
       }
     })
-    dsmSyncEmptyGroups(purgedNow, activeId)
+    dsmSyncEmptyGroups(activeId)
     // issue #16：等隐藏标记落定后再校准展开计数（数据层优先，DOM 标记兜底）。
-    dsmSyncOverflowLabels(purgedNow, activeId)
+    dsmSyncOverflowLabels(activeId)
   }
   dsmRepaintDots = paint
   const paintToast = (msg, kind) => {
@@ -4298,7 +3727,6 @@ function installSidebarStatusDots() {
     // toastDurationFor，这里把侧栏通道并进来）。
     setTimeout(() => t.remove(), toastDurationFor(msg, kind))
   }
-  dsmNotifySink = paintToast
   // ---- 侧栏就地展开子代理（issue #6）------------------------------------
   // DSH 按设计不渲染子代理行（ui-subagent 明文 "omitted from the ordinary
   // sidebar"），所以插件自己把它们在父行下方补渲染出来：点击徽标就地展开，
@@ -4309,26 +3737,42 @@ function installSidebarStatusDots() {
   try { for (const id of JSON.parse(localStorage.getItem(DSM_KEY_SUBS) || '[]')) if (typeof id === 'string') dsmSubsOpen.add(id) } catch (e) {}
   const dsmSaveSubsOpen = () => { try { localStorage.setItem(DSM_KEY_SUBS, JSON.stringify([...dsmSubsOpen])) } catch (e) {} }
   const dsmSubTrees = new Map()
+  dsmPruneTrees = (verified) => {
+    let changed = false
+    const parents = new Set([...dsmLineage.values()].filter(info => info.origin === 'subagent').map(info => info.parentSession))
+    for (const pid of dsmSubsOpen) {
+      if (verified && (!dsmVisible.has(pid) || !parents.has(pid))) {
+        dsmSubsOpen.delete(pid); changed = true
+      }
+    }
+    if (changed) dsmSaveSubsOpen()
+    for (const [pid, rec] of dsmSubTrees) {
+      if (!dsmVisible.has(pid) || !dsmSubsOpen.has(pid) || rec.status === 'loading') dsmSubTrees.delete(pid)
+      else rec.nodes = pruneTree(rec.nodes, dsmVisible)
+    }
+  }
   const SUB_TTL_MS = 15000
   async function dsmFetchSubTree(pid) {
-    const cached = dsmSubTrees.get(pid)
-    if (cached && Date.now() - cached.ts < SUB_TTL_MS) return cached
-    dsmSubTrees.set(pid, { ts: Date.now(), status: 'loading', nodes: (cached && cached.nodes) || [] })
+    if (!dsmVisible.has(pid) || !dsmSubsOpen.has(pid)) return
+    const request = { ts: Date.now(), status: 'loading', nodes: [] }
+    dsmSubTrees.set(pid, request)
     try {
       const r = await postJSON('/archived-sessions/lineage-tree', { sessionId: pid })
-      dsmSubTrees.set(pid, { ts: Date.now(), status: 'ready', nodes: (r && r.nodes) || [] })
+      if (dsmSubTrees.get(pid) !== request) return
+      request.nodes = pruneTree(r?.nodes, dsmVisible)
+      request.status = 'ready'
     } catch (e) {
-      dsmSubTrees.set(pid, { ts: Date.now(), status: 'error', nodes: [], error: String((e && e.message) || e) })
+      if (dsmSubTrees.get(pid) !== request) return
+      request.status = 'error'; request.error = String(e?.message || e)
     }
-    if (dsmRepaintDots) dsmRepaintDots()
-    return dsmSubTrees.get(pid)
+    dsmRepaintDots?.()
   }
   async function dsmSubAction(sid, kind) {
     try {
       await postJSON('/archived-sessions/delete', { sessionId: sid })
       if (kind === 'purge') {
         await postJSON('/archived-sessions/trash/purge', { sessionId: sid })
-        dsmMarkPurged([sid])
+        dsmInvalidateSidebar()
         paintToast('已彻底删除该子代理')
       } else {
         paintToast('已移入回收站')
@@ -4339,7 +3783,7 @@ function installSidebarStatusDots() {
       // 后台重取：loading 期间沿用上一步的乐观结果（dsmFetchSubTree 保留旧
       // nodes），新数据到达后再刷新一次，不会闪回「加载中」。
       for (const pid of [...dsmSubTrees.keys()]) dsmFetchSubTree(pid)
-      dsmLoadTrashIds()
+      dsmLoadSidebar()
       if (dsmRepaintDots) dsmRepaintDots()
     } catch (e) { paintToast('操作失败：' + String((e && e.message) || e)) }
   }
@@ -4354,7 +3798,7 @@ function installSidebarStatusDots() {
   }
   function dsmToggleSubs(badge) {
     const pid = badge && badge.dataset ? badge.dataset.dsmParentId : null
-    if (!pid) return
+    if (!dsmVisible.has(pid)) return
     if (sidebarAdapter.disabled) {
       paintToast('侧栏适配器已停用（上游结构变化），请改从 设置 → 会话管理 查看子代理')
       return
@@ -4382,7 +3826,10 @@ function installSidebarStatusDots() {
     }
     if (!open) { if (box) box.remove(); return }
     const rec = dsmSubTrees.get(pid)
-    if (!rec) { dsmFetchSubTree(pid); return }
+    if (!rec || (rec.status !== 'loading' && Date.now() - rec.ts > SUB_TTL_MS)) {
+      if (box) box.remove()
+      dsmFetchSubTree(pid); return
+    }
     if (!box) {
       box = document.createElement('div')
       box.setAttribute('data-dsm-subs', pid)
@@ -4411,7 +3858,6 @@ function installSidebarStatusDots() {
     if (!flat.length) {
       const p = document.createElement('div'); p.className = 'dsm-sub-note'; p.textContent = '该会话没有子代理'; box.appendChild(p); return
     }
-    const canPurgeSub = dsmActionCapability('physicalPurge', 'purge')
     for (const [n, depth] of flat) {
       const r = document.createElement('div')
       r.className = 'dsm-sub-row' + (n.live ? ' dsm-sub-live' : '')
@@ -4420,6 +3866,7 @@ function installSidebarStatusDots() {
       // 行内按钮自己 stopPropagation，不会误触发。
       r.title = '打开这个子代理会话'
       r.addEventListener('click', async () => {
+        if (!dsmVisible.has(pid) || !dsmVisible.has(n.sessionId)) return
         const res = await dsmOpenSessionById(n.sessionId, n.parentSession || pid)
         if (res === 'ok') return
         const msg = openSubagentToast(res, n.title, 'sidebar')
@@ -4441,7 +3888,7 @@ function installSidebarStatusDots() {
       del.className = 'dsm-sub-btn'
       del.textContent = '删除'
       del.title = '移入回收站，可在回收站恢复'
-      del.addEventListener('click', (e) => { e.stopPropagation(); e.preventDefault(); dsmSubAction(n.sessionId, 'delete') })
+      del.addEventListener('click', (e) => { e.stopPropagation(); e.preventDefault(); if (dsmVisible.has(pid) && dsmVisible.has(n.sessionId)) dsmSubAction(n.sessionId, 'delete') })
       acts.appendChild(del)
       // 彻底删除是破坏性操作，只放在会话管理面板里（那里有二次确认、回收站
       // 与墓碑一整套安全网）。侧栏只提供「删除」（进回收站，可恢复）。
@@ -4461,14 +3908,14 @@ function installSidebarStatusDots() {
     // 空闲时维持低频 32s（3.4.1 移除全表轮询的性能决策不回退——这里轮询的
     // 是轻量 authority 路由，且仅在有活可补的窗口期加速）。T1：精判同闸。
     const cadence = (dsmWarmPending || dsmRefinePending) ? 1 : 8
-    if (++dsmTrashTick % cadence === 0) dsmLoadTrashIds()
+    if (++dsmTrashTick % cadence === 0) dsmLoadSidebar()
     paint()
   }
   tick()
-  dsmLoadTrashIds()
+  dsmLoadSidebar()
   // v3.6.2 C：冷启动快速二拍——首拉响应可能仍被空白精判/预热排队压着，
   // 1.5s 后再拉一次，把「⑂ 分支」等后到信息的台阶从 32s 缩到秒级。
-  const coldSecondBeat = setTimeout(() => dsmLoadTrashIds(), 1500)
+  const coldSecondBeat = setTimeout(() => dsmLoadSidebar(), 1500)
   paint()
   const obs = new MutationObserver(schedulePaint)
   obs.observe(document.body, {
@@ -4485,340 +3932,19 @@ function installSidebarStatusDots() {
     clearInterval(tickTimer)
     clearTimeout(coldSecondBeat)
     obs.disconnect()
-    dsmNotifySink = null
+    dsmRepaintDots = null; dsmPruneTrees = null; ++dsmRequest
+    if (dsmTrashRetryTimer !== null) clearTimeout(dsmTrashRetryTimer)
+    dsmTrashRetryTimer = null
+    dsmSubTrees.clear(); clearSidebarProjection()
     dsmTeardownSidebarAug()
   }
-}
-
-// Cross-workspace drag/drop for the native DSH sidebar. DSH does not expose a
-// sidebar-row plugin slot, so the adapter discovers session/workspace rows from
-// their React fiber nodes, while the actual move remains entirely host-owned.
-// The existing “移动会话” menu is also the keyboard-accessible fallback.
-// 同上：拖拽增强的观察器 / interval / document 级 pointerdown|drag* 监听器只装一份。
-let sidebarDragInstalled = false
-// 「当前拖的是一条会话行」——自动滚动只认这个状态。从 Finder 拖文件、拖选文本、
-// 拖图片进窗口同样会触发 dragover，那些绝不该把侧栏滚起来。
-let dsmSessionDragActive = false
-function installSidebarWorkspaceDrag() {
-  if (typeof document === 'undefined') return
-  if (sidebarDragInstalled) return
-  sidebarDragInstalled = true
-  let sessions = new Map()
-  let dragging = null
-  let moving = false
-
-  // 识别统一走 sidebarAdapter（可版本化、可整体降级）；adapter 停用后拖拽
-  // 行为整体退出，不残留在官方侧栏上。
-  const sessionForRow = (row) => {
-    const { node, group } = sidebarAdapter.recognize(row)
-    return sessionForNodes(group ? [node, group].filter(Boolean) : [node], sessions)
-  }
-  const workspaceForRow = (row) => {
-    // A session row's fiber chain also contains its parent workspace node.
-    // Reject it explicitly so only the visible workspace header is a drop zone.
-    if (sessionForRow(row)) return null
-    const { group } = sidebarAdapter.recognize(row)
-    return group ? workspaceForNodes([group]) : null
-  }
-  const eventRow = (event) => {
-    for (const item of event.composedPath ? event.composedPath() : []) {
-      if (item instanceof Element && item.getAttribute('role') === 'treeitem') return item
-    }
-    return event.target instanceof Element ? event.target.closest('[role="treeitem"]') : null
-  }
-  const toast = (message) => {
-    const el = document.createElement('div')
-    el.className = 'dsm-toast'
-    el.setAttribute('role', 'status')
-    el.textContent = message
-    document.body.appendChild(el)
-    setTimeout(() => el.remove(), toastDurationFor(message))  // T2：并轨按字数定时
-  }
-  const clearVisuals = () => {
-    document.querySelectorAll('.dsm-drag-source,.dsm-drop-target').forEach((el) => el.classList.remove('dsm-drag-source', 'dsm-drop-target'))
-  }
-  const decorateRows = () => {
-    if (sidebarAdapter.disabled) return
-    document.querySelectorAll('[role="treeitem"]').forEach((row) => {
-      const session = sessionForRow(row)
-      const ws = workspaceForRow(row)
-      if (session) {
-        row.setAttribute('aria-description', '可拖动到其他工作区；键盘用户可通过更多菜单中的移动会话操作')
-      }
-      if (ws) row.setAttribute('data-dsm-workspace-drop', '')
-    })
-  }
-  const refresh = async () => {
-    try {
-      const sessionResult = await postJSON('/archived-sessions/sessions', {})
-      sessions = new Map((sessionResult.items || []).map((item) => [String(item.sessionId), item]))
-      decorateRows()
-    } catch (e) { /* sidebar enhancement remains optional */ }
-  }
-
-  // Capture before DSH's delegated React handlers. DSH reserves the same
-  // native drag gesture for reordering sessions inside one group; only a real
-  // workspace-heading target is intercepted here, so same-group sorting keeps
-  // its official behavior.
-  // 指针按下先于 dragstart 数十到数百毫秒，正好用来给「Map 里还没有的行」预热：
-  // replace the 5s poll with a just-in-time fetch, so a brand-new session is
-  // draggable on the first gesture without a background poll.
-  document.addEventListener('pointerdown', (event) => {
-    if (moving) return
-    const row = eventRow(event)
-    if (!row || sessionForRow(row)) return
-    maybeRefresh()
-  }, true)
-
-  document.addEventListener('dragstart', (event) => {
-    dsmSessionDragActive = false
-    if (sidebarAdapter.disabled) return
-    const moveCapability = dsmActionCapability('relocateSession') || dsmActionCapability('move')
-    if (!moveCapability || !moveCapability.available) return
-    const row = eventRow(event)
-    const item = row && sessionForRow(row)
-    if (!item || moving) return
-    dragging = item
-    dsmSessionDragActive = true
-    row.classList.add('dsm-drag-source')
-  }, true)
-  document.addEventListener('dragover', (event) => {
-    const row = eventRow(event)
-    const target = row && workspaceForRow(row)
-    if (!dragging || !target || moving) return
-    if (!canDropOnWorkspace(dragging, target)) return
-    event.preventDefault()
-    event.stopPropagation()
-    if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
-    document.querySelectorAll('.dsm-drop-target').forEach((el) => { if (el !== row) el.classList.remove('dsm-drop-target') })
-    row.classList.add('dsm-drop-target')
-  }, true)
-  document.addEventListener('drop', async (event) => {
-    const row = eventRow(event)
-    const item = dragging
-    const target = row && workspaceForRow(row)
-    if (!item || !target || moving || !canDropOnWorkspace(item, target)) return
-    event.preventDefault()
-    event.stopPropagation()
-    moving = true
-    clearVisuals()
-    row.classList.add('dsm-drag-busy')
-    try {
-      const result = await postActiveAware('/archived-sessions/move', { sessionId: item.sessionId, targetPath: target.path })
-      // 会话被 DSH 打开时服务端只登记排队：磁盘与工作区分组都没动。这条路径绝不能
-      // 本地改行 + 报成功——那会让用户以为移动已完成，而侧栏刷新后该行又跳回原工作区
-      //（用户 2026-09-10 报的「说移动成功但还在原工作区」就是这个）。排队时只如实说明。
-      if (result && result.queued) {
-        await dsmLoadTrashIds()
-        toast(result.notes && result.notes.length ? result.notes.join(' ') : '会话正被 DSH 打开，已排队待移动；重启 DSH 后会自动完成（请先别打开它）。')
-        return
-      }
-      sessions.set(item.sessionId, { ...item, workspacePath: result.workspacePath || target.path, workspaceTitle: result.workspaceTitle || target.title })
-      await dsmLoadTrashIds()
-      toast(result && result.already
-        ? `已在「${result.workspaceTitle || target.title}」`
-        : `已移到「${result.workspaceTitle || target.title}」`)
-    } catch (error) {
-      toast('移动失败：' + String((error && error.message) || error))
-    } finally {
-      moving = false
-      dragging = null
-      dsmSessionDragActive = false
-      row.classList.remove('dsm-drag-busy')
-      decorateRows()
-    }
-  }, true)
-  document.addEventListener('dragend', () => {
-    dragging = null
-    dsmSessionDragActive = false
-    clearVisuals()
-  }, true)
-
-  let decorateTimer = null
-  const scheduleDecorate = () => {
-    if (decorateTimer) return
-    decorateTimer = requestAnimationFrame(() => { decorateTimer = null; decorateRows() })
-  }
-  refresh()
-  const observer = new MutationObserver(scheduleDecorate)
-  observer.observe(document.body, { childList: true, subtree: true })
-  // 原先这里每 5s 无脑全表刷新一次。该接口在 host 侧要遍历全部会话，
-  // 大库（issue #1: 49 会话 / 14 万帧）上每次都是一次重活，页面挂着就一直占宿主 CPU，
-  // 连累 session.history 之类 RPC 超时。拖拽元数据根本不需要 5s 精度：
-  //   - 背景标签页完全不刷新
-  //   - 前台每 60s 兜底一次
-  //   - 标签页重新可见、或真正开始拖拽而 Map 里没有该行时，按需刷新
-  let lastRefreshAt = Date.now()
-  const maybeRefresh = () => {
-    if (typeof document !== 'undefined' && document.hidden) return
-    lastRefreshAt = Date.now()
-    return refresh()
-  }
-  const REFRESH_MS = 60000
-  setInterval(() => {
-    if (typeof document !== 'undefined' && document.hidden) return
-    if (Date.now() - lastRefreshAt < REFRESH_MS) return
-    maybeRefresh()
-  }, REFRESH_MS)
-  if (typeof document !== 'undefined' && document.addEventListener) {
-    document.addEventListener('visibilitychange', () => {
-      if (document.hidden) return
-      if (Date.now() - lastRefreshAt < 30000) return
-      maybeRefresh()
-    })
-  }
-}
-
-/**
- * 拖拽自动滚动：会话列表经常比侧栏高得多，把会话往列表顶端（或底端）拖时，
- * 视口外的工作区标题够不着。这里只观察原生 drag 事件、只滚侧栏里那个
- * role="tree" 的滚动容器，不参与、也不改变 DSH 自己的拖放判定。
- *
- * 安装纪律（HMR 安全）：cordis 的 HMR 是「先 apply 新模块，再跑旧模块的
- * cleanup」。按版本号 early-return 会让新实例误以为自己已经装好，紧接着旧
- * cleanup 把监听器摘掉 —— 自动滚动从此永久失效。所以这里**无条件**摘掉上一代，
- * 再用 token 认领自己这一份；cleanup 只在 token 还对得上时才动手。
- */
-const DRAG_AUTO_SCROLL_VERSION = 2
-const DRAG_AUTO_SCROLL_KEY = Symbol.for('dsh.sessions-manager.drag-auto-scroll')
-const DRAG_AUTO_SCROLL_EDGE = 64
-const DRAG_AUTO_SCROLL_MAX_STEP = 20
-const DRAG_AUTO_SCROLL_HOVER_SYNC_MS = 120
-// 侧栏外拖拽时不必每个 dragover 都重新上溯 DOM：容器没找到就按这个间隔重试。
-const DRAG_AUTO_SCROLL_RESOLVE_RETRY_MS = 120
-
-function installSidebarDragAutoScroll() {
-  if (typeof document === 'undefined' || typeof window === 'undefined') return null
-  const previous = globalThis[DRAG_AUTO_SCROLL_KEY]
-  if (previous && typeof previous.dispose === 'function') {
-    try { previous.dispose() } catch (error) { /* 上一代坏了也要继续装新的 */ }
-  }
-  const token = Symbol('dsm-drag-auto-scroll')
-  const state = { x: 0, y: 0, raf: 0, container: null, lastResolve: 0, lastHoverSync: 0, dataTransfer: null }
-  // 先读 role（属性，O(1)）再算样式：原先每个祖先都跑一次 querySelector，60 次/秒
-  // 的 dragover 在长侧栏上等于持续子树扫描。
-  const scrollableTreeAt = (node) => {
-    let el = node instanceof Element ? node : null
-    while (el !== null && el !== document.body && el !== document.documentElement) {
-      if (el.getAttribute('role') === 'tree') {
-        const overflowY = window.getComputedStyle(el).overflowY
-        if ((overflowY === 'auto' || overflowY === 'scroll' || overflowY === 'overlay')
-          && el.scrollHeight - el.clientHeight > 1) return el
-      }
-      el = el.parentElement
-    }
-    return null
-  }
-  // 光标停在列表上方（侧栏标题一带）时 target 已经不在列表里；挑「横向覆盖光标、
-  // 且最靠左」的那棵树——文档里可能还有别的 role="tree"（设置面板等），
-  // 盲取 querySelector 的第一个会滚错容器。
-  const sidebarTreeUnder = () => {
-    let best = null
-    let bestLeft = Infinity
-    document.querySelectorAll('[role="tree"]').forEach((el) => {
-      const rect = el.getBoundingClientRect()
-      if (rect.width <= 0) return
-      if (state.x < rect.left || state.x > rect.right) return
-      if (rect.left < bestLeft) { best = el; bestLeft = rect.left }
-    })
-    return best
-  }
-  const resolveContainer = (target) => scrollableTreeAt(target) || scrollableTreeAt(sidebarTreeUnder())
-  const speedAt = (container) => {
-    const rect = container.getBoundingClientRect()
-    return dragAutoScrollStep({
-      y: state.y,
-      top: rect.top,
-      bottom: rect.bottom,
-      edge: DRAG_AUTO_SCROLL_EDGE,
-      maxStep: DRAG_AUTO_SCROLL_MAX_STEP,
-    })
-  }
-  // 滚动之后光标下的行换了，浏览器不会补发 dragover；补一条合成事件，让目标
-  // 高亮（本插件）与插入标记（DSH 原生排序）跟着滚动后的位置走。
-  // 必须复用真实拖拽的 dataTransfer：空 DataTransfer 没有 types，上游若按 types
-  // 判定「这是不是会话拖拽」，会把插入标记判成非拖拽，反而清掉高亮。
-  const syncHover = () => {
-    if (!dsmSessionDragActive) return
-    const now = Date.now()
-    if (now - state.lastHoverSync < DRAG_AUTO_SCROLL_HOVER_SYNC_MS) return
-    state.lastHoverSync = now
-    if (typeof DragEvent !== 'function' || !state.dataTransfer) return
-    const target = document.elementFromPoint(state.x, state.y)
-    if (target === null) return
-    try {
-      target.dispatchEvent(new DragEvent('dragover', {
-        bubbles: true,
-        cancelable: true,
-        composed: true,
-        clientX: state.x,
-        clientY: state.y,
-        dataTransfer: state.dataTransfer,
-      }))
-    } catch (error) { /* 合成事件失败不影响滚动本身 */ }
-  }
-  const tick = () => {
-    state.raf = 0
-    const container = state.container
-    // 没有可滚容器就不必空转 rAF：下一次 dragover 会重新启动循环。
-    if (!dsmSessionDragActive || container === null || !container.isConnected) return
-    const step = speedAt(container)
-    if (step !== 0) {
-      const before = container.scrollTop
-      container.scrollTop = before + step
-      if (container.scrollTop !== before) syncHover()
-    }
-    state.raf = window.requestAnimationFrame(tick)
-  }
-  const stop = () => {
-    state.container = null
-    state.lastResolve = 0
-    state.dataTransfer = null
-    if (state.raf !== 0) window.cancelAnimationFrame(state.raf)
-    state.raf = 0
-  }
-  const onDragOver = (event) => {
-    // 真实拖拽的 dataTransfer 只在事件期间有效，缓存给滚动后的合成 dragover 复用。
-    if (event.dataTransfer) state.dataTransfer = event.dataTransfer
-    if (!dsmSessionDragActive) { stop(); return }
-    if (event.clientX === 0 && event.clientY === 0) return
-    state.x = event.clientX
-    state.y = event.clientY
-    if (state.container === null || !state.container.isConnected) {
-      const target = event.target instanceof Element ? event.target : null
-      // 光标已经在列表行上（treeitem）时立刻解析，不必等重试窗口；只有在侧栏
-      // 之外拖着走时才节流，避免每帧上溯 DOM。
-      const insideList = target !== null && target.closest('[role="treeitem"]') !== null
-      const now = Date.now()
-      if (insideList || now - state.lastResolve >= DRAG_AUTO_SCROLL_RESOLVE_RETRY_MS) {
-        state.lastResolve = now
-        state.container = resolveContainer(target)
-      }
-    }
-    if (state.container !== null && state.raf === 0) state.raf = window.requestAnimationFrame(tick)
-  }
-  document.addEventListener('dragover', onDragOver, true)
-  document.addEventListener('dragend', stop, true)
-  document.addEventListener('drop', stop, true)
-  window.addEventListener('blur', stop)
-  const dispose = () => {
-    document.removeEventListener('dragover', onDragOver, true)
-    document.removeEventListener('dragend', stop, true)
-    document.removeEventListener('drop', stop, true)
-    window.removeEventListener('blur', stop)
-    stop()
-    const current = globalThis[DRAG_AUTO_SCROLL_KEY]
-    if (current !== undefined && current.token === token) delete globalThis[DRAG_AUTO_SCROLL_KEY]
-  }
-  globalThis[DRAG_AUTO_SCROLL_KEY] = { version: DRAG_AUTO_SCROLL_VERSION, token, dispose }
-  return dispose
 }
 
 export function apply(ctx) {
   dsmClientCtx = ctx
   dsmLoadCapabilities()
   // 活跃会话心跳：页面隐藏时不发（用户没在看；host 侧 TTL 到期后自然失效，
-  // 于是「无法证明活跃」→ 放行移动，不会把会话永久锁死）。
+  // 避免离线页面永久阻止自动归档）。
   const beat = () => {
     if (typeof document !== 'undefined' && document.hidden) return
     reportActiveSession(false).catch(() => {})
@@ -4827,7 +3953,7 @@ export function apply(ctx) {
   const beatTimer = setInterval(beat, DSM_ACTIVE_HEARTBEAT_MS)
   const beatAc = typeof AbortController !== 'undefined' ? new AbortController() : null
   if (beatAc && typeof document !== 'undefined' && document.addEventListener) {
-    // 标签页重新可见：立刻补一次（切回来后第一件事就可能是移动）。
+    // 标签页重新可见：立刻补一次。
     document.addEventListener('visibilitychange', () => { if (!document.hidden) beat() }, { signal: beatAc.signal })
   }
   ctx.effect(() => () => { clearInterval(beatTimer); if (beatAc) beatAc.abort() })
@@ -4848,14 +3974,6 @@ export function apply(ctx) {
   // MutationObserver 与全部注入 DOM 一并回收（否则泄漏到页面关闭）。
   const disposeSidebarDots = installSidebarStatusDots()
   if (disposeSidebarDots) ctx.effect(() => disposeSidebarDots)
-  installSidebarWorkspaceDrag()
-  // 拖拽自动滚动只挂原生 drag 监听，插件停用 / HMR 时靠返回的 disposer 摘干净。
-  // 不能写成 `ctx.effect(() => () => globalThis[key].dispose())`：HMR 时旧 cleanup
-  // 晚于新 apply 执行，按全局键摘除会连新一代的监听器一起摘掉（即 install 那段
-  // 注释里说的死锁）。
-  const disposeDragAutoScroll = installSidebarDragAutoScroll()
-  if (disposeDragAutoScroll) ctx.effect(() => disposeDragAutoScroll)
-  const workspacesSvc = ctx.get('workspaces')
   // 设置左导航图标：id 必须与下面 `settings.section` 的贡献一致，外壳按 id 配对
   // （`renderSlot('settings.section.icon', ..., { only: row.id, fallback: navIcon(id) })`）。
   // 配对成功后 fallback 的齿轮不再渲染，行里只剩我们这一颗。
@@ -4870,7 +3988,7 @@ export function apply(ctx) {
   ctx.slots.inject('settings.section', () =>
     ctx.slots.register(
       { name: 'settings.section', id: 'session-manager', order: 90, label: '会话管理' },
-      (props) => <SessionPanel {...props} workspacesSvc={workspacesSvc} />,
+      (props) => <SessionPanel {...props} />,
     ),
   )
 }
