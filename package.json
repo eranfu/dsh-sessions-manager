@@ -1,71 +1,70 @@
 {
-  "name": "dsh-sessions-manager",
-  "description": "DSH 会话管理插件：工作区归属、归档、回收站、子代理血缘、空白会话清理与存储统计。支持 DSH 0.2.0 到 0.2.2-rc.5。Session manager for DeepSeek Harness: workspaces, archive, trash and lineage.",
-  "version": "3.9.0-team.1",
-  "type": "module",
-  "main": "lib/index.js",
-  "exports": {
-    ".": "./lib/index.js",
-    "./client": "./lib/client.js",
-    "./package.json": "./package.json"
-  },
-  "files": [
-    "lib",
-    "src",
-    "cordis.patch.yml",
-    "README.md",
-    "README.en.md",
-    "LICENSE",
-    "assets"
-  ],
-  "keywords": [
-    "deepseek-harness",
-    "dsh-plugin",
-    "dsh",
-    "session-manager",
-    "archived-sessions",
-    "session"
-  ],
-  "license": "MIT",
-  "repository": {
-    "type": "git",
-    "url": "https://github.com/TOBYCAI/dsh-sessions-manager.git"
-  },
-  "scripts": {
-    "build": "node build.mjs",
-    "test": "node --test tests/*.test.js",
-    "check:dist": "npm run build && git diff --exit-code -- lib",
-    "check:sessions": "node scripts/check-session-health.mjs",
-    "prepack": "node build.mjs",
-    "check:runtime": "node scripts/compat-runtime.mjs ${DSH_RUNTIME:-$HOME/.dsh/runtime}"
-  },
-  "devDependencies": {
-    "esbuild": "^0.25.0"
-  },
-  "dsh": {
-    "bundle": {
-      "patch": "./cordis.patch.yml"
-    },
-    "client": {
-      "inject": [
-        "@deepseek-ai/dsh-client-ui-settings",
-        "@deepseek-ai/dsh-client-ui-layout",
-        "@deepseek-ai/dsh-client-locale"
-      ],
-      "platform": "web"
-    }
-  },
-  "peerDependencies": {
-    "@deepseek-ai/cordis": "^4.0.1",
-    "@deepseek-ai/dsh-host-webserver": ">=0.2.0-0",
-    "@deepseek-ai/dsh-workspace": ">=0.2.0-0",
-    "@deepseek-ai/dsh-session-persistence-jsonl": ">=0.2.0-0",
-    "@deepseek-ai/dsh-session-query": ">=0.2.0-0",
-    "@deepseek-ai/dsh-storage-domain": ">=0.2.0-0",
-    "@deepseek-ai/dsh-client-ui-settings": ">=0.2.0-0",
-    "react": "^18.2.0"
-  },
-  "allowScripts": {
-    "esbuild@0.25.0": true
-  }
+    "name":  "dsh-sessions-manager",
+    "description":  "DSH 会话管理插件：工作区归属、归档、回收站、子代理血缘、空白会话清理与存储统计。支持 DSH 0.2.0 到 0.2.2-rc.5。Session manager for DeepSeek Harness: workspaces, archive, trash and lineage.",
+    "version":  "3.9.0-team.1",
+    "type":  "module",
+    "main":  "lib/index.js",
+    "exports":  {
+                    ".":  "./lib/index.js",
+                    "./client":  "./lib/client.js",
+                    "./package.json":  "./package.json"
+                },
+    "files":  [
+                  "lib",
+                  "src",
+                  "cordis.patch.yml",
+                  "README.md",
+                  "README.en.md",
+                  "LICENSE",
+                  "assets"
+              ],
+    "keywords":  [
+                     "deepseek-harness",
+                     "dsh-plugin",
+                     "dsh",
+                     "session-manager",
+                     "archived-sessions",
+                     "session"
+                 ],
+    "license":  "MIT",
+    "repository":  {
+                       "type":  "git",
+                       "url":  "https://github.com/TOBYCAI/dsh-sessions-manager.git"
+                   },
+    "scripts":  {
+                    "build":  "node build.mjs",
+                    "test":  "node --test tests/*.test.js",
+                    "check:dist":  "npm run build \u0026\u0026 git diff --exit-code -- lib",
+                    "check:sessions":  "node scripts/check-session-health.mjs",
+                    "check:runtime":  "node scripts/compat-runtime.mjs ${DSH_RUNTIME:-$HOME/.dsh/runtime}"
+                },
+    "devDependencies":  {
+                            "esbuild":  "^0.25.0"
+                        },
+    "dsh":  {
+                "bundle":  {
+                               "patch":  "./cordis.patch.yml"
+                           },
+                "client":  {
+                               "inject":  [
+                                              "@deepseek-ai/dsh-client-ui-settings",
+                                              "@deepseek-ai/dsh-client-ui-layout",
+                                              "@deepseek-ai/dsh-client-locale"
+                                          ],
+                               "platform":  "web"
+                           }
+            },
+    "peerDependencies":  {
+                             "@deepseek-ai/cordis":  "^4.0.1",
+                             "@deepseek-ai/dsh-host-webserver":  "\u003e=0.2.0-0",
+                             "@deepseek-ai/dsh-workspace":  "\u003e=0.2.0-0",
+                             "@deepseek-ai/dsh-session-persistence-jsonl":  "\u003e=0.2.0-0",
+                             "@deepseek-ai/dsh-session-query":  "\u003e=0.2.0-0",
+                             "@deepseek-ai/dsh-storage-domain":  "\u003e=0.2.0-0",
+                             "@deepseek-ai/dsh-client-ui-settings":  "\u003e=0.2.0-0",
+                             "react":  "^18.2.0"
+                         },
+    "allowScripts":  {
+                         "esbuild@0.25.0":  true
+                     }
 }
