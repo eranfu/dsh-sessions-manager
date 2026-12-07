@@ -24,32 +24,6 @@ test('opening a menu reads one exact session, and unknown never means unstarred'
   assert.equal(await readMenuStar(undefined, () => assert.fail()), null)
 })
 
-test('numeric disclosure preserves keyboard button, label and current target on row reuse', () => {
-  const syncChildBadge = contract('syncChildBadge')
-  let button = null, clicks = [], handler
-  const attrs = new Map()
-  const row = {
-    querySelector: () => button,
-    ownerDocument: { createElement(tag) { assert.equal(tag, 'button'); return {
-      dataset: {}, getAttribute: k => attrs.get(k), setAttribute: (k, v) => attrs.set(k, v),
-      addEventListener(k, fn) { assert.equal(k, 'click'); handler = fn }, remove() { button = null },
-    } } },
-    appendChild(b) { assert.equal(button, null); button = b },
-  }
-  const toggle = b => clicks.push(b.dataset.dsmParentId)
-  syncChildBadge(row, 'first', 2, false, toggle)
-  const original = button
-  assert.equal(button.type, 'button'); assert.equal(button.textContent, '2')
-  assert.equal(attrs.get('aria-expanded'), 'false'); assert.match(attrs.get('aria-label'), /展开.*2.*子代理/)
-  syncChildBadge(row, 'next', 12, true, toggle)
-  assert.equal(button, original); assert.equal(button.textContent, '12'); assert.equal(attrs.get('aria-expanded'), 'true')
-  assert.match(button.title, /收起.*12.*子代理/); assert.equal(button.title, attrs.get('aria-label'))
-  handler({ currentTarget: button, stopPropagation() {}, preventDefault() {} })
-  assert.deepEqual(clicks, ['next'])
-  syncChildBadge(row, 'next', 0, false, toggle)
-  assert.equal(button, null)
-})
-
 test('refresh discards stale titles, dangling parent links and whole hidden subtrees', () => {
   const sidebarProjection = contract('sidebarProjection'), pruneTree = contract('pruneTree')
   const raw = { visibleSessionIds: ['parent', 'keep'], directoryComplete: false,

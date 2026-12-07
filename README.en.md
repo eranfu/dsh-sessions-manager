@@ -11,7 +11,7 @@
 
 Use Settings → 会话管理 for session history, the recycle bin and workspace membership. In the sidebar, open a session menu to star it or select a parent’s numeric badge to expand its visible subagents.
 
-## Compatibility build: 3.8.2-team.4
+## Compatibility build: 3.9.0-team.1
 
 On DSH 0.2.2-rc.5, workspace membership and archive/restore belong to the native registry. An existing path alone never assigns a session to that workspace. Ordinary views exclude archived trees, including from warming and cached titles. An optional `visibleSessionDirectory` service can supply complete coverage, including unassigned offline sessions. It must exclude archived subtrees at source and declare `contract: 'visible-session-directory/v1'`. Its synchronous `capture()` returns `{rows: [{header}], confirm(): void}` with unique IDs. Confirmation must throw if the original snapshot is no longer current. No per-ID file scan fills missing size or timestamp data. Source failures, replacement and stale captures abort the current read rather than falling back to a global scan. Without this service, rc.5 can verify previously known and workspace-accounted ids when an archive exists, but an unseen, unassigned offline session may be absent. `directoryComplete: false` means partial, not zero. Use the explicit history view for archived sessions. Native rows are not replaced. Cross-workspace moves are unavailable. The following install commands refer to upstream; this compatibility build is identified by its pinned source revision.
 
@@ -43,8 +43,8 @@ To remove it: `dsh plugin --profile desktop remove dsh-sessions-manager`. No ses
 | Where | What's added |
 |---|---|
 | Sidebar session ⋯ menu | Mark unread, star / unstar, delete session |
-| Sidebar parent rows | Numeric subagent disclosure and fork marker |
-| Settings → 会话管理 | Search, filters, details and batch actions |
+| Sidebar parent rows | A "▸ N" subagent folding badge, a green "⑂ 分支" badge |
+| Settings → 会话管理 | Session list with search, filters, details and batch actions |
 | Same panel → Recycle bin | Deleted sessions, restorable or purgeable |
 
 ## Sidebar
@@ -57,11 +57,13 @@ Native actions such as pin, rename and archive are unchanged.
 - **Star / unstar** reads the named session only. If the value is unavailable, no toggle is offered.
 - **Delete session** (bottom, in red). Goes to the recycle bin, not an immediate physical delete.
 
-Since `0.2.2` the host renders this menu in a portal, so walking up the DOM no longer reaches the session row. The plugin registers through the official `ctx.contextMenus.register({ target: 'session' })` instead. The session id is handed over by the host, and nothing depends on DOM shape. On `0.1.7` through `0.2.1`, where that service doesn't exist, it falls back to DOM injection.
+Since `0.2.2` the host renders this menu in a portal, so walking up the DOM no longer reaches the session row. The plugin registers through the official `ctx.contextMenus.register({ target: 'session' })` instead. The session id is handed over by the host, and nothing depends on DOM shape. On `0.2.0` through `0.2.1`, where that service doesn't exist, it falls back to DOM injection.
 
 ### Subagents and branches
 
-The numeric badge is a button: focus it and press Enter or Space, or click it, to expand or collapse visible subagents. Its accessible name includes the count and its expanded state is exposed separately.
+DSH's sidebar deliberately doesn't render subagent rows. The plugin reads the official header fields (`origin: 'subagent'`, `parentSession`, `delegationDepth`) and injects those rows under their parent: a rounded "▸ N" badge shows up when the parent row is selected or hovered (N is the subagent count; the full wording lives in the tooltip and the screen-reader label), clicking it expands the indented children, clicking a child opens that subagent through the official API. Delete a subagent and the folded list shrinks with it.
+
+Child titles come from the official projection cache, and cold sessions are warmed in the background: a skeleton bar holds the space while warming, and the real title fills in on its own once warmup settles, so a row never stays stuck on half an id. Sessions that genuinely have no title (older runtimes without a warmup channel, or logs that never carried a title event) read "未命名 · short id", still distinguishable from each other, with the full id available on hover.
 
 Forked sessions carry a green "⑂ 分支" badge; hover to see which session they came from.
 
@@ -186,7 +188,7 @@ The plugin hides empty rows in the sidebar, but **the current session is never h
 
 ![Sidebar ⋯ menu: mark unread, move session, delete session](assets/screenshot-session-submenu.png)
 
-![Sidebar subagent folding ("▸ N 子代理" badge + in-place expansion) and the "⑂ 分支" branch badge](assets/screenshot-session-subagent.png)
+![Sidebar subagent folding ("▸ N" badge + in-place expansion) and the "⑂ 分支" branch badge](assets/screenshot-session-subagent.png)
 
 ![Settings panel "Session Manager" (lineage grouping / empty view / collapsed filters)](assets/screenshot-session-settings.png)
 
@@ -214,11 +216,12 @@ The plugin hides empty rows in the sidebar, but **the current session is never h
 - **Empty detection leans conservative.** Decode failures count as non-empty, which is deliberate, so the Empty view may miss a few genuinely empty sessions.
 - **Deleting also writes DSH's native archive.** It's what keeps DSH's own ledger in agreement and stops sessions from coming back after you uninstall. If you want one gone for good, purge it from the recycle bin.
 - **Stars, tags and presets are per machine.** They live in the local DSH data directory and don't sync to your account.
-- **Older runtimes expose less.** On `0.1.5` and earlier only operations that can be verified safely are enabled; the rest are marked in the panel with a reason.
+- **The support floor is `0.2`.** `0.1.x` is no longer supported: that persistence generation has no session-handle contract, so reads, the recycle bin, permanent delete and cross-workspace moves cannot be implemented safely. On `0.1.x` the plugin still loads, but the panel reports that DSH 0.2 or later is required instead of guessing a degraded path.
+- **Older runtimes expose less.** Within the `0.2` line, `0.2.0` and `0.2.1` lack `contextMenus` and the projection cache, so the menu falls back to DOM injection and cold titles fall back to log correction; everything else enables only what can be verified safely.
 
 ## Compatibility
 
-Works on DSH Desktop and `dsh web` with the same host + client, and on macOS / Windows / Linux, anywhere DSH runs. The host is built as Node ESM targeting `node22`, the browser half is React, and neither depends on OS-specific APIs.
+Supports DSH `0.2.0` and later (`0.1.x` is no longer supported). Works on DSH Desktop and `dsh web` with the same host + client, and on macOS / Windows / Linux, anywhere DSH runs. The host is built as Node ESM targeting `node22`, the browser half is React, and neither depends on OS-specific APIs.
 
 | Upstream runtime | Upstream verification | Baseline behavior (before this compatibility build) |
 |---|---|---|
@@ -226,16 +229,14 @@ Works on DSH Desktop and `dsh web` with the same host + client, and on macOS / W
 | `0.2.2-rc.3` | verified | Left-nav icon uses the official `settings.section.icon` slot; menu resolution is synchronous with a pre-warmed snapshot (rc.3 gives async `resolve` a 1 s budget); duplicate registration guarded (rc.3 throws on the same id twice); design tokens moved to current names; blank detection covers the 0.2.2 state events; cold titles come from the official persisted projection cache (`sessionProjectionCache`, zero I/O), whose `blank` is used as a one-way pre-filter, and blank sidebar rows now match upstream by hiding everything except the current session |
 | `0.2.2-rc.1` | verified | Session menu moved to the official `contextMenus` data registration; delete also writes the native archive flag; `inject` keeps only packages that really exist |
 | `0.2.1-rc.2` | verified | Session format still v4; persistence became a cordis plugin (both shapes mount); sidebar wraps rows, folded counts calibrated from `sessionCount`; the empty-group container is the role-less `groupSection` |
-| `0.2.0-rc.1` / `rc.2` | verified | `ctx.sessions` became a data-stream service, opening a session goes through `uiWorkspace.openSession`; peer ranges widened to `>=0.1.0-rc.6`; the active session is reported by the client heartbeat |
-| `0.1.7-rc.2` | verified | Session format v4, format catalog split into its own package; moves re-sample the header against the backend format |
-| `0.1.5` / `0.1.3` / `0.1.2` | verified | Older runtimes only enable operations that can be verified safely |
+| `0.2.0-rc.1` / `rc.2` | verified | `ctx.sessions` became a data-stream service, opening a session goes through `uiWorkspace.openSession`; the active session is reported by the client heartbeat |
 
 Unverified future runtimes get only the safely recognisable subset. The panel's own messages and the `/archived-sessions/capabilities` payload are what count, not whether a method happens to exist.
 
-### What's reduced on old runtimes, and where the workarounds sit
+### Capability boundaries and the routes around them
 
 - **Restoring from the bin** first confirms the underlying session still exists (live / `stat` / list, three levels). Gone returns `DSM_SESSION_MISSING`, already purged returns `DSM_SESSION_PURGED`, index present but log vanished returns `DSM_SESSION_LOG_MISSING`; when the location can't be verified it says `unverified` rather than pretending. Restoring into a deleted workspace succeeds and notes that the session is temporarily ungrouped.
-- **Permanent delete / empty bin / automatic purge**: the official contract has no delete API, so this keeps the legacy half-official route: three guarded derivations from the backend instance's storage root (root → session-directory layout → session-id ownership check), then the directory is removed and re-checked with the official `stat`. Sessions with active writes are refused (409). If derivation fails (say the storage root can't be established) the capability is disabled with a reason rather than deleting blind. Sibling generations in the same directory go too, otherwise DSH falls back to an older one and the delete accomplishes nothing.
+- **Permanent delete / empty bin / automatic purge**: the official contract has no delete API, so this keeps the half-official private-path route: three guarded derivations from the backend instance's storage root (root → session-directory layout → session-id ownership check), then the directory is removed and re-checked with the official `stat`. Sessions with active writes are refused (409). If derivation fails (say the storage root can't be established) the capability is disabled with a reason rather than deleting blind. Sibling generations in the same directory go too, otherwise DSH falls back to an older one and the delete accomplishes nothing.
 - **Purge tombstones don't suppress new sessions.** If a session with the same id is created again, the tombstone steps aside and the new one shows up normally.
 - **Metadata caching**: change detection uses the official snapshot `revision` on newer runtimes (comparable within one process only, never written to a cross-restart cache file) and a `(mtime, size)` fingerprint on older ones. List cwd and creation time come straight from the snapshot header without reading the log; titles aren't read at page load either: a missing title renders blank and arrives from a background queue. A read failure and "this session truly has no title" are kept strictly apart: a failure writes no cache and is retried later (immediately once that log changes), so one transient failure never leaves a session stuck at "(untitled)".
 - **Auto-archive** finds no reliable "last active" signal on newer runtimes, so when idleness can't be proven the check is skipped (`no-activity-data`) instead of guessing.
@@ -263,10 +264,10 @@ build.mjs           esbuild build script (emits lib/, reproducible build stamp)
 lib/index.js        prebuilt host (ESM)
 lib/client.js       prebuilt client (ModuleLoader CJS handshake)
 
-src/index.js               host entry: /archived-sessions/* routes, archive / recycle-bin / move orchestration
+src/index.js               host entry: /archived-sessions/* routes, archive / recycle-bin orchestration
 src/compat/capabilities.js capability probe (decides which operations a persistence generation allows)
 src/compat/persistence.js  persistence adapter: stat the official locate() result first, derive from disk otherwise
-src/handle-era-ops.js      SessionHandle-era operations (archive / move / permanent delete)
+src/handle-era-ops.js      SessionHandle-era operations (permanent delete; move retired)
 src/handle-era-paths.js    guarded path derivation (root → directory layout → session-id ownership → highest generation)
 src/path-guard.js          log-path ownership checks (pure)
 src/active-session.js      active-session reporting (per-clientId buckets + 45s TTL)

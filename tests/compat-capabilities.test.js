@@ -2,26 +2,21 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { detectCapabilities, requireCapability } from '../src/compat/capabilities.js'
 
-const legacyWorkspace = () => ({
+const fullWorkspace = () => ({
   archiveSession() {}, headers: new Map(), sessionPaths: new Map(), replaceHeaderIndex() {},
 })
 
-test('legacy JSONL shape supports purge but does not authorize moving a log', () => {
+test('pre-0.1.3 readFrom/locate shape is reported unsupported, never silently degraded', () => {
   const value = detectCapabilities({
-    persistence: { readFrom() {}, locate() {} }, workspaceRegistry: legacyWorkspace(),
+    persistence: { readFrom() {}, locate() {} }, workspaceRegistry: fullWorkspace(),
   })
-  assert.equal(value.persistence, 'legacy')
-  // 新规范键名
-  assert.equal(value.actions.physicalPurge.available, true)
-  assert.equal(value.actions.relocateSession.available, false)
-  assert.equal(value.actions.restoreIndexedSession.available, true)
-  assert.equal(value.actions.softTrash.available, true)
-  assert.equal(value.actions.readInspection.available, true)
+  assert.equal(value.persistence, 'unsupported')
+  for (const key of ['readInspection', 'softTrash', 'restoreIndexedSession', 'physicalPurge', 'relocateSession']) {
+    assert.equal(value.actions[key].available, false, key)
+    assert.match(value.actions[key].reason, /0\.2/, key)
+  }
+  // 归档只依赖 workspaceRegistry，与持久化代际无关，仍然可用。
   assert.equal(value.actions.archive.available, true)
-  // 旧键名别名仍存在（client/路由过渡期兼容）
-  assert.equal(value.actions.purge.available, true)
-  assert.equal(value.actions.move.available, false)
-  assert.equal(value.actions.restoreTrash.available, true)
 })
 
 test('SessionHandle shape: guarded purge is independent of relocation', () => {
@@ -37,10 +32,10 @@ test('SessionHandle shape: guarded purge is independent of relocation', () => {
   // restore 不再无条件宣称可用，但 stat 存在 → 可校验 → 可用
   assert.equal(gated.actions.restoreIndexedSession.available, true)
 
-  // A backend root and implementation-detail Maps are not a relocation API.
+  // 守卫式删除需要后端 root，但 root 与注册表内部 Map 都不是移动契约。
   const enabled = detectCapabilities({
     persistence: { open() {}, stat() {}, root: '/tmp/dsh-sessions' },
-    workspaceRegistry: legacyWorkspace(),
+    workspaceRegistry: fullWorkspace(),
   })
   assert.equal(enabled.actions.physicalPurge.available, true)
   assert.equal(enabled.actions.relocateSession.available, false)
@@ -60,15 +55,22 @@ test('SessionHandle shape: guarded purge is independent of relocation', () => {
 test('restoreIndexedSession is unavailable when existence cannot be verified', () => {
   const value = detectCapabilities({ persistence: {}, workspaceRegistry: {} })
   assert.equal(value.actions.restoreIndexedSession.available, false)
-  assert.match(value.actions.restoreIndexedSession.reason, /校验/)
+  assert.match(value.actions.restoreIndexedSession.reason, /0\.2/)
   assert.equal(value.actions.softTrash.available, false)
 })
 
-test('legacy restore requires at least one existence-check path', () => {
-  const value = detectCapabilities({ persistence: { locate() {} }, workspaceRegistry: legacyWorkspace() })
-  // 无 readFrom 也无 stat：无法校验底层会话 → 恢复必须降级
+test('locate alone no longer buys purge: the handle contract is the floor', () => {
+  const value = detectCapabilities({ persistence: { locate() {} }, workspaceRegistry: fullWorkspace() })
   assert.equal(value.actions.restoreIndexedSession.available, false)
-  assert.equal(value.actions.physicalPurge.available, true, 'purge 只依赖 locate')
+  assert.equal(value.actions.physicalPurge.available, false)
+  assert.match(value.actions.physicalPurge.reason, /0\.2/)
+})
+
+test('handle without root still verifies existence, so restore stays available', () => {
+  const value = detectCapabilities({ persistence: { open() {} }, workspaceRegistry: fullWorkspace() })
+  assert.equal(value.actions.restoreIndexedSession.available, true)
+  assert.equal(value.actions.readInspection.available, true)
+  assert.equal(value.actions.physicalPurge.available, false)
 })
 
 test('requireCapability returns a stable conflict error', () => {
