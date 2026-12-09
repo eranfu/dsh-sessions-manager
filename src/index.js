@@ -1841,12 +1841,42 @@ export function apply(ctx) {
     }
   }
 
+  // [dsh-sessions-manager team 2026-12-09 -06:00]
+  // 现象：会话已归档后迟到的 session/title（归档之后宿主流才把这次改名交过来）会把
+  // 它的 id 重新写进进程内的侧栏权威标题缓存 authorityTitleCache。列表不再显示它，
+  // 但缓存里重新有了它，直到下一次刷新被 retireHidden 清掉——「已归档的会话不常驻」
+  // 这条团队规则因此被破坏。
+  // 证据：team.3 的旧实现在同一个 session/title 处理器上带准入判断，原行是
+  // `if (authorityTitleCache.has(id)) authorityTitleCache.set(id, event.data.title)`，
+  // 附注「A late rename is not visibility admission」——见父仓 27768a05（从已验证 npm
+  // 源复现发布侧栏包）的行重写配方该处。1d9e0bc 的快照式整合丢掉了这层约束，只剩无
+  // 条件 set。临时探针在 1d9e0bc 上复现：给已归档 id 喂一条 session/title，缓存写入
+  // 计数 1（应当为 0），同一路径的未归档对照写入 1（说明观察点有效）。
+  // 为什么必须修：archivedState() 是插件自建的唯一归档判据，事件路径绕过它，等于让
+  // 不可见的会话长期留在渲染和接口都能读到的投影里。
+  // 选择：在本处用插件已有的归档状态源 archivedState() 判一次，不引入第二份状态、
+  // 不改事件语义。读不到归档状态时（域尚未打开或值非法）退回旧 team.3 的 has() 规则
+  // ——同样不会由事件单独造出缓存键，也不会因此损失可见会话的改名。非归档会话保持
+  // 1d9e0bc 的现有行为。
+  // 验证：临时探针用同一条事件喂两个 id——已归档的必须不写缓存，未归档对照仍必须写
+  // 入（证明观察点没失效）。修复前归档那个失败，修复后两者均符合预期。
+  function titleCacheAdmits(id) {
+    try {
+      return !archivedState().archivedSessionIds.some((value) => String(value) === String(id))
+    } catch (error) {
+      return authorityTitleCache.has(id)
+    }
+  }
+
   ctx.effect(() => {
     const disposers = []
 
     if (typeof ctx.on === 'function') disposers.push(ctx.on('session/event', (session, event) => {
       if (event && event.type === 'session/title' && event.data && typeof event.data.title === 'string') {
-        authorityTitleCache.set(String(session.id), event.data.title)
+        // A late rename is not visibility admission: an archived session must not be
+        // re-admitted into the in-memory title cache by an event alone.
+        const id = String(session.id)
+        if (titleCacheAdmits(id)) authorityTitleCache.set(id, event.data.title)
       }
     }))
 
