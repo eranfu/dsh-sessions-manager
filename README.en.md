@@ -11,7 +11,7 @@
 
 Use Settings → 会话管理 for session history, the recycle bin and workspace membership. In the sidebar, open a session menu to star it or select a parent’s numeric badge to expand its visible subagents.
 
-## Compatibility build: 3.9.0-team.1
+## Compatibility build: 3.9.2-team.1
 
 On DSH 0.2.2-rc.5, workspace membership and archive/restore belong to the native registry. An existing path alone never assigns a session to that workspace. Ordinary views exclude archived trees, including from warming and cached titles. An optional `visibleSessionDirectory` service can supply complete coverage, including unassigned offline sessions. It must exclude archived subtrees at source and declare `contract: 'visible-session-directory/v1'`. Its synchronous `capture()` returns `{rows: [{header}], confirm(): void}` with unique IDs. Confirmation must throw if the original snapshot is no longer current. No per-ID file scan fills missing size or timestamp data. Source failures, replacement and stale captures abort the current read rather than falling back to a global scan. Without this service, rc.5 can verify previously known and workspace-accounted ids when an archive exists, but an unseen, unassigned offline session may be absent. `directoryComplete: false` means partial, not zero. Use the explicit history view for archived sessions. Native rows are not replaced. Cross-workspace moves are unavailable. The following install commands refer to upstream; this compatibility build is identified by its pinned source revision.
 
@@ -56,6 +56,8 @@ Native actions such as pin, rename and archive are unchanged.
 - **Mark unread** (top). The status dot turns blue, and the mark clears itself when you open the session. The blue dot is clickable too, and clicking it clears the mark.
 - **Star / unstar** reads the named session only. If the value is unavailable, no toggle is offered.
 - **Delete session** (bottom, in red). Goes to the recycle bin, not an immediate physical delete.
+
+All three carry a leading icon sized and stroked like the native items, adding no row height; without a host `contextMenu.icon` slot they degrade to text only.
 
 Since `0.2.2` the host renders this menu in a portal, so walking up the DOM no longer reaches the session row. The plugin registers through the official `ctx.contextMenus.register({ target: 'session' })` instead. The session id is handed over by the host, and nothing depends on DOM shape. On `0.2.0` through `0.2.1`, where that service doesn't exist, it falls back to DOM injection.
 

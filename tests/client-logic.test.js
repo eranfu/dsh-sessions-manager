@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { aliveSessionCount, applyTagFilter, ascBranchTime, authoritativeTitleForFirstPaint, branchTimeKey, collapsedVisibleTotal, countRenderedVisible, effectiveTitleOf, filterShapeFromSaved, filterSnapshotOf, foldBranches, foldOrphanSubagents, foldSubagents, matchWorkspaceFilter, openSubagentToast, overflowPlan, pathTail, remainingRows, shortId, shouldHideEmptyGroup, STAR_ICON_KEYS, starMenuIconKey, starMenuLabel, starredOf, tagDeleteConfirm, titleBackfillDecision, TOAST_MAX_MS, TOAST_MIN_MS, toastDurationFor, WS_GONE, WS_UNGROUPED } from '../src/client/logic.js'
+import { aliveSessionCount, applyTagFilter, ascBranchTime, authoritativeTitleForFirstPaint, branchTimeKey, collapsedVisibleTotal, countRenderedVisible, effectiveTitleOf, filterShapeFromSaved, filterSnapshotOf, foldBranches, foldOrphanSubagents, foldSubagents, matchWorkspaceFilter, openSubagentToast, overflowPlan, pathTail, remainingRows, shortId, shouldHideEmptyGroup, STAR_ICON_KEYS, starMenuIconKey, MENU_ICON_KEYS, unreadMenuIconKey, starMenuLabel, starredOf, tagDeleteConfirm, titleBackfillDecision, TOAST_MAX_MS, TOAST_MIN_MS, toastDurationFor, WS_GONE, WS_UNGROUPED } from '../src/client/logic.js'
 
 test('authoritative title only corrects the first cold paint', () => {
   assert.equal(authoritativeTitleForFirstPaint({ firstPaint: true, rendered: '旧 header', authoritative: '最新标题' }), '最新标题')
@@ -33,6 +33,13 @@ test('starMenuIconKey maps starred state onto the registered icon keys', () => {
   assert.notEqual(STAR_ICON_KEYS.on, STAR_ICON_KEYS.off)
 })
 
+test('unreadMenuIconKey maps marked state onto distinct icon keys and all MENU_ICON_KEYS are unique', () => {
+  assert.equal(unreadMenuIconKey(true), MENU_ICON_KEYS.markRead)
+  assert.equal(unreadMenuIconKey(false), MENU_ICON_KEYS.markUnread)
+  assert.equal(unreadMenuIconKey(undefined), MENU_ICON_KEYS.markUnread)
+  const values = Object.values(MENU_ICON_KEYS)
+  assert.equal(new Set(values).size, values.length)
+})
 test('starMenuLabel flips between star and unstar copy', () => {
   assert.equal(starMenuLabel(true), '取消收藏')
   assert.equal(starMenuLabel(false), '收藏会话')
