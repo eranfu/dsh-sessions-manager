@@ -1,7 +1,7 @@
 {
   "name": "dsh-sessions-manager",
   "description": "DSH 会话管理插件：工作区归属、归档、回收站、标签与筛选、子代理血缘、空白会话清理，附磁盘占用与会话详情。支持 DSH 0.2.0 到 0.2.2-rc.5。Session manager for DeepSeek Harness: workspaces, archive, trash, lineage and details.",
-  "version": "3.9.2-team.1",
+  "version": "3.9.5-team.1",
   "type": "module",
   "main": "lib/index.js",
   "exports": {

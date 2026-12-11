@@ -11,7 +11,7 @@
 
 在「设置 → 会话管理」查看历史、回收站与工作区归属。侧栏菜单可以收藏当前会话；父行的数字按钮可以展开可见子代理。
 
-## 兼容版本：3.9.2-team.1
+## 兼容版本：3.9.5-team.1
 
 在 DSH 0.2.2-rc.5，工作区归属和归档/恢复以原生注册表为准，目录路径相同不等于已经归组。普通视图排除整棵归档子树，不预热其标题，不保留其侧栏缓存。可选服务 `visibleSessionDirectory` 能在源端排除归档子树，并提供包含未归组离线会话的完整目录。契约为 `contract: 'visible-session-directory/v1'`，同步 `capture()` 返回 `{rows: [{header}], confirm(): void}`；行须具有唯一 ID，`confirm()` 仅在原快照仍有效时正常返回。插件只用这些头部，不为补齐大小或时间逐条读盘。服务失败、替换或快照过期都会中止当前读取，不退回全量查询。未提供此服务的 rc.5 保留原有降级：存在归档时，插件可核实此前已知或已登记到工作区的会话，但可能漏掉从未见过的未归组离线会话。`directoryComplete: false` 表示范围不全，不是零条。查归档请显式切换历史视图；插件不接管宿主原生会话行。本版不支持跨工作区搬移。下列安装命令指向上游；本兼容版本以固定源码修订号识别。
 
@@ -95,7 +95,7 @@ fork 出来的会话带绿色「⑂ 分支」标记，悬停能看到来源父�
 
 列表上方只有一句话说明现在看到的是什么，比如「显示 5 个会话，另有 4 个子代理折叠在父会话下」。
 
-筛选栏下面还有一排维护用的按钮：存储占用、标签管理、自动归档。点开才占地方，平时不挡路。
+搜索框独占首行，按 Esc 可清空；工作区、标签、排序和分组在下一行。标题右侧的存储占用、标签管理与自动归档工具每次只展开一项。
 
 ### 会话详情
 
@@ -186,27 +186,23 @@ fork 出来的会话带绿色「⑂ 分支」标记，悬停能看到来源父�
 ## 上游截图（旧版界面）
 
 <details>
-<summary>展开查看 10 张截图（侧边栏菜单 / 侧栏子代理折叠 / 设置面板 / 批量移动 / 空白视图 / 自动归档 / 存储占用 / 已收藏 / 回收站 / 会话详情）</summary>
+<summary>展开查看 8 张截图（侧边栏菜单 / 设置面板 / 已收藏 / 会话详情 / 批量移动 / 自动归档 / 存储占用 / 回收站）</summary>
 
 ![主页侧边栏 ⋯ 菜单（标记未读、移动会话、删除会话）](assets/screenshot-session-submenu.png)
 
-![主页侧边栏子代理折叠（「▸ N」徽标 + 就地展开）与「⑂ 分支」标记](assets/screenshot-session-subagent.png)
-
-![设置面板「会话管理」（血缘分组 / 空白视图 / 筛选收纳）](assets/screenshot-session-settings.png)
-
-![批量移动面板与吸顶批量操作栏](assets/screenshot-session-multimove.png)
-
-![空白会话视图（事件类型法识别）](assets/screenshot-session-empty.png)
-
-![自动归档面板（维护栏内联展开）](assets/screenshot-session-autoarch.png)
-
-![存储占用分析（维护栏内联展开）](assets/screenshot-session-storage.png)
+![设置面板「会话管理」（搜索筛选、血缘分组与分段管理工具栏）](assets/screenshot-session-settings.png)
 
 ![已收藏（星标）视图](assets/screenshot-session-starred.png)
 
-![回收站](assets/screenshot-session-trash.png)
+![会话详情（磁盘占用 / 统计 / 工具使用与导出）](assets/screenshot-session-details.png)
 
-![会话详情（磁盘占用 / 统计 / 工具使用）](assets/screenshot-session-details.png)
+![批量移动面板与吸顶批量操作栏](assets/screenshot-session-multimove.png)
+
+![自动归档面板（右上角分段控件展开）](assets/screenshot-session-autoarch.png)
+
+![存储占用分析（右上角分段控件展开）](assets/screenshot-session-storage.png)
+
+![回收站（恢复与彻底清理）](assets/screenshot-session-trash.png)
 
 </details>
 

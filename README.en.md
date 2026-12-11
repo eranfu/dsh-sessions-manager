@@ -11,7 +11,7 @@
 
 Use Settings → 会话管理 for session history, the recycle bin and workspace membership. In the sidebar, open a session menu to star it or select a parent’s numeric badge to expand its visible subagents.
 
-## Compatibility build: 3.9.2-team.1
+## Compatibility build: 3.9.5-team.1
 
 On DSH 0.2.2-rc.5, workspace membership and archive/restore belong to the native registry. An existing path alone never assigns a session to that workspace. Ordinary views exclude archived trees, including from warming and cached titles. An optional `visibleSessionDirectory` service can supply complete coverage, including unassigned offline sessions. It must exclude archived subtrees at source and declare `contract: 'visible-session-directory/v1'`. Its synchronous `capture()` returns `{rows: [{header}], confirm(): void}` with unique IDs. Confirmation must throw if the original snapshot is no longer current. No per-ID file scan fills missing size or timestamp data. Source failures, replacement and stale captures abort the current read rather than falling back to a global scan. Without this service, rc.5 can verify previously known and workspace-accounted ids when an archive exists, but an unseen, unassigned offline session may be absent. `directoryComplete: false` means partial, not zero. Use the explicit history view for archived sessions. Native rows are not replaced. Cross-workspace moves are unavailable. The following install commands refer to upstream; this compatibility build is identified by its pinned source revision.
 
@@ -95,7 +95,7 @@ Search matches title, session ID and workspace name. The workspace dropdown list
 
 Above the list there's a single sentence telling you what you're looking at, like "Showing 5 sessions, 4 more subagents folded under their parents".
 
-Under the filter row sits a strip of maintenance buttons: storage usage, tags, auto-archive. They only take up room once opened.
+Search occupies the first row; press Esc to clear it. Workspace, tag, sort and grouping share the next row. The header groups storage usage, tags and auto-archive; only one tool expands at a time.
 
 ### Session details
 
@@ -186,27 +186,23 @@ The plugin hides empty rows in the sidebar, but **the current session is never h
 ## Upstream screenshots (older UI)
 
 <details>
-<summary>Expand for the 10 screenshots (sidebar menu / sidebar subagent folding / settings panel / batch move / empty view / auto-archive / storage usage / starred / recycle bin / session details)</summary>
+<summary>Expand for the 8 screenshots (sidebar menu / settings panel / starred / session details / batch move / auto-archive / storage usage / recycle bin)</summary>
 
 ![Sidebar ⋯ menu: mark unread, move session, delete session](assets/screenshot-session-submenu.png)
 
-![Sidebar subagent folding ("▸ N" badge + in-place expansion) and the "⑂ 分支" branch badge](assets/screenshot-session-subagent.png)
-
-![Settings panel "Session Manager" (lineage grouping / empty view / collapsed filters)](assets/screenshot-session-settings.png)
-
-![Batch move sheet and the sticky batch action bar](assets/screenshot-session-multimove.png)
-
-![Empty-sessions view (event-type detection)](assets/screenshot-session-empty.png)
-
-![Auto-archive panel (inline sheet in the maintenance bar)](assets/screenshot-session-autoarch.png)
-
-![Storage analysis (inline sheet in the maintenance bar)](assets/screenshot-session-storage.png)
+![Settings panel "Session Manager" (search and filters, lineage grouping, and the segmented maintenance toolbar)](assets/screenshot-session-settings.png)
 
 ![Starred (favorites) view](assets/screenshot-session-starred.png)
 
-![Recycle bin](assets/screenshot-session-trash.png)
+![Session details: disk usage / stats / tool usage and export](assets/screenshot-session-details.png)
 
-![Session details: disk usage / stats / tool usage](assets/screenshot-session-details.png)
+![Batch move sheet and the sticky batch action bar](assets/screenshot-session-multimove.png)
+
+![Auto-archive panel (segmented control expanded in the header)](assets/screenshot-session-autoarch.png)
+
+![Storage usage analysis (segmented control expanded in the header)](assets/screenshot-session-storage.png)
+
+![Recycle bin (restore and purge)](assets/screenshot-session-trash.png)
 
 </details>
 

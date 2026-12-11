@@ -1247,8 +1247,19 @@ export function apply(ctx) {
   //      直接用 snapshot.revision（无 locate 可用，也绝不绕私有路径补 stat）
   //   3. 缓存未命中的会话**绝不在请求路径上同步投影**（issue #8：runtime 的
   //      readTitleSnapshots 每条都是整本解码）——入队后台预热，先以占位元数据返回
+  const inFlightSessionScans = new Map()
   async function allSessionItemsDetailed(opts = {}) {
-    const history = opts.includeArchived === true || opts.onlyArchived === true
+    // Concurrent panel and history requests both ask for usage. Share a scan
+    // only when its visibility scope and returned metadata are identical.
+    const scope = opts.onlyArchived === true ? 'archived' : opts.includeArchived === true ? 'history' : 'visible'
+    const key = `${scope}:${!!opts.usage}`
+    if (inFlightSessionScans.has(key)) return inFlightSessionScans.get(key)
+    const run = allSessionItemsDetailedImpl(opts, scope).finally(() => inFlightSessionScans.delete(key))
+    inFlightSessionScans.set(key, run)
+    return run
+  }
+  async function allSessionItemsDetailedImpl(opts, scope) {
+    const history = scope !== 'visible'
     const { entries, directoryComplete, account, live, key, archived: currentArchived } = await directory(history)
     const entryById = new Map(entries.map(e => [e.id, e]))
     const ids = [...entryById.keys()]
