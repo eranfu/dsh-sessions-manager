@@ -31,7 +31,8 @@ import { detectCapabilities, requireCapability } from './compat/capabilities.js'
 import { pathOwnsSession } from './path-guard.js'
 import { purgeSessionArtifacts } from './handle-era-ops.js'
 import { classifyLineage, emptyScanCandidate, isEmptyEventTypes, subagentDescendantsOf, EMPTY_DECODE_LIMIT } from './lineage.js'
-import { cachedTitleOf, readCachedHints } from './projection-hints.js'
+import { createCachedHintsReader, detectProjectionReadFace } from './projection-hints.js'
+import { createShadowProbe } from './shadow-read.js'
 
 // 构建指纹：build.mjs 以 define 在编译期注入；直接以源码运行（测试）时为 'dev'。
 // 用途：capabilities 带出 buildStamp，一眼判断「运行中的 host 是不是这份构建」——
@@ -269,13 +270,8 @@ export function apply(ctx) {
   //   1. 服务不存在（0.1.7 / 0.2.0 早期）→ null，行为与 3.8.0 完全一致；
   //   2. 只当提示用（缓存可能过期但永不超前），title 为空仍是「未知」→ 交预热；
   //   3. blank 只做单向预筛（见 projection-hints.js 的说明）。
-  function cachedHintsOf(header) {
-    if (!header || typeof header !== 'object') return null
-    try { return readCachedHints(ctx.get('sessionProjectionCache'), ctx.get('sessionProjections'), header) } catch (e) { return null }
-  }
-
-  function cachedTitleOfHeader(header) {
-    try { return cachedTitleOf(ctx.get('sessionProjectionCache'), ctx.get('sessionProjections'), header) } catch (e) { return null }
+  function createHintsReader() {
+    try { return createCachedHintsReader(ctx.get('sessionProjectionCache'), ctx.get('sessionProjections')) } catch (e) { return { face: 'none', hintsOf: () => null, titleOf: () => null } }
   }
 
   // 持久缓存只服务**冷会话**：live 会话的标题以注册表投影为准（上游也这么分：
@@ -284,6 +280,18 @@ export function apply(ctx) {
   function isLiveSession(liveStore, id) {
     try { return !!(liveStore && typeof liveStore.get === 'function' && liveStore.get(id)) } catch (e) { return false }
   }
+
+  // —— 影子读探针（3.9.9 诊断基座，默认关闭）———————————————————————————
+  // 把官方权威标题（sessionQuery.readTitleSnapshots，整本解码、慢）与本插件的
+  // 快链结果抽样对照，差异落盘。用途只有一个：在 4.0 讨论「读路径要不要收敛
+  // 到官方」之前，先拿到等价性证据。开启方式：DSH_SESSIONS_MANAGER_SHADOW_READ=1。
+  // 关着的时候 observe() 立刻返回，零开销。
+  const shadowProbe = createShadowProbe({
+    query: () => { try { return ctx.get('sessionQuery') } catch (e) { return undefined } },
+    logPath: join(STATE_DIR, 'shadow-read.jsonl'),
+    enabled: process.env.DSH_SESSIONS_MANAGER_SHADOW_READ === '1',
+    maxTitle: MAX_TITLE,
+  })
 
   function archivedState() {
     // rc.5 exposes a durable getter and a serialized archive writer. An invalid
@@ -1277,11 +1285,12 @@ export function apply(ctx) {
       ])
     } catch (e) {}
     const visibleIds = ids.filter((id) => !hiddenIds.has(id))
+    const hintsReader = createHintsReader()
     if (history) {
       const usage = await collectUsage(entries, key)
       const items = visibleIds.filter(id => !opts.onlyArchived || currentArchived.has(id)).map(id => {
         const h = entryById.get(id)?.header
-        const title = projectionTitleOf(live, id) || cachedTitleOfHeader(h) || null
+        const title = projectionTitleOf(live, id) || (isLiveSession(live, id) ? null : hintsReader.titleOf(h)) || null
         return { ...buildItem(id, { ...h, title }, usage, !!opts.usage, account), archived: currentArchived.has(id) }
       })
       const { starredSessionIds } = await stars.read(), starred = new Set(starredSessionIds)
@@ -1310,7 +1319,7 @@ export function apply(ctx) {
     for (const id of missing) {
       const entry = entryById.get(id)
       const header = entry && entry.header ? entry.header : null
-      const title = projectionTitleOf(live, id) || (isLiveSession(live, id) ? null : cachedTitleOfHeader(header))
+      const title = projectionTitleOf(live, id) || (isLiveSession(live, id) ? null : hintsReader.titleOf(header))
       // 只信非空字符串：null = 未知（cell 可能还没折叠），继续往下走。
       if (title == null) { unresolved.push(id); continue }
       const meta = {
@@ -1382,6 +1391,9 @@ export function apply(ctx) {
     }
     if (directoryComplete && typeof key !== 'function') { await gcStars(ids); await gcTags(ids) }
     assertCurrent(key)
+    // 影子读：抽样校验标题快链。fire-and-forget——开关关闭时同步返回，
+    // 开启时也在后台跑，绝不拖慢本次响应。
+    shadowProbe.observe(items).catch(() => {})
     return { items, usage, directoryComplete, key }
   }
 
@@ -1485,9 +1497,10 @@ export function apply(ctx) {
     // 官方持久投影缓存的冷提示（同步、零 I/O）。标题与 blank 共用同一次读取——
     // 每条会话只查一次表，别在下面的血缘循环里再查一遍。
     // 必须声明在 if 之外：血缘循环对所有 entries 都要读它。
+    const hintsReader = createHintsReader()
     const hintsById = new Map()
     for (const entry of entries) {
-      const hints = cachedHintsOf(entry.header)
+      const hints = hintsReader.hintsOf(entry.header)
       if (hints) hintsById.set(String(entry.id), hints)
     }
     if (ids.length) {
@@ -1814,20 +1827,28 @@ export function apply(ctx) {
       .filter((_, i) => exists[i])
       .map(([path, tool]) => ({ path, tool }))
       .slice(0, MAX_FILES)
-    // lineage：分叉子会话（非 subagent）与子代理（origin==='subagent'），source 去重。
+    // lineage：分叉子会话（分支）、子代理（origin==='subagent'）与旁支（origin==='side'，
+    // 0.3+），source 去重。rewind（0.3+）官方按普通会话顶替已归档的源，不是管理
+    // 意义上的「子会话」，不进任何集合；它自己的详情仍透出 parentSession，
+    // 绑定子树不把它渲染成子节点。
     const lineage = {
+      origin: (meta && typeof meta.origin === 'string') ? meta.origin : null,
       parentSessionId: (meta && typeof meta.parentSession === 'string') ? meta.parentSession : null,
       children: [],
       subagents: [],
+      sides: [],
     }
     const childrenSet = new Set()
     const subagentSet = new Set()
+    const sideSet = new Set()
     try {
       if (typeof sp.list === 'function') {
         for (const entry of await persistence.listEntries()) {
           const h = entry.header
           if (String(h.parentSession) !== String(sid)) continue
-          if (h.origin === 'subagent') subagentSet.add(h.id); else childrenSet.add(h.id)
+          if (h.origin === 'subagent') subagentSet.add(h.id)
+          else if (h.origin === 'side') sideSet.add(h.id)
+          else if (h.origin !== 'rewind') childrenSet.add(h.id)
         }
       }
     } catch (e) { /* best-effort */ }
@@ -1835,12 +1856,15 @@ export function apply(ctx) {
       try {
         sessions.list().forEach((s) => {
           if (String(s.header.parentSession) !== String(sid)) return
-          if (s.header.origin === 'subagent') subagentSet.add(s.id); else childrenSet.add(s.id)
+          if (s.header.origin === 'subagent') subagentSet.add(s.id)
+          else if (s.header.origin === 'side') sideSet.add(s.id)
+          else if (s.header.origin !== 'rewind') childrenSet.add(s.id)
         })
       } catch (e) { /* best-effort */ }
     }
     lineage.children = [...childrenSet]
     lineage.subagents = [...subagentSet]
+    lineage.sides = [...sideSet]
     return {
       sessionId: sid,
       sizeBytes,
@@ -1930,7 +1954,9 @@ export function apply(ctx) {
             }
           }
         } catch (e) { /* 老客户端不带 body：保留上一次记录 */ }
-        json(res, { ...capabilities, buildStamp: BUILD_STAMP, clientMenu: clientMenuProbe, clientUi: clientUiProbe })
+        let projectionReadFace = 'none'
+        try { projectionReadFace = detectProjectionReadFace(ctx.get('sessionProjectionCache'), ctx.get('sessionProjections')) } catch (e) { /* best-effort */ }
+        json(res, { ...capabilities, buildStamp: BUILD_STAMP, projectionReadFace, clientMenu: clientMenuProbe, clientUi: clientUiProbe })
       },
     }))
 
@@ -2229,6 +2255,20 @@ export function apply(ctx) {
       },
     }))
 
+    // 影子读诊断报告（3.9.9）：只读汇总，用来判断快链与官方权威标题的差异面。
+    // 未开启时返回 enabled:false，不做任何解码。
+    disposers.push(ctx.webServer.register({
+      kind: 'exact',
+      path: '/archived-sessions/shadow-read',
+      handler: async (req, res) => {
+        try {
+          json(res, shadowProbe.report())
+        } catch (e) {
+          json(res, { error: String((e && e.message) || e) }, 500)
+        }
+      },
+    }))
+
     // Star / unstar one or many sessions (收藏, schema v3).
     disposers.push(ctx.webServer.register({
       kind: 'exact',
@@ -2442,8 +2482,9 @@ export function apply(ctx) {
       },
     }))
 
-    // 子代理血缘树（管理视图数据面）：给定父会话，返回 origin==='subagent'
-    // 的递归子树。DSH 原生目录（ui-subagent）只读，这里补管理能力的数据来源。
+    // 绑定子会话血缘树（管理视图数据面）：给定父会话，返回 origin==='subagent'
+    // 与 'side'（0.3+ 旁支）的递归子树，节点带 side 旗标供徽标区分。DSH 原生
+    // 目录（ui-subagent）只读，这里补管理能力的数据来源。
     // 只读官方 header 血缘字段（parentSession/origin/delegationDepth/createdAt），
     // 标题走 v3.6.2 的纯缓存读取（metaCache/持久索引/权威缓存），未命中入后台
     // 预热、本轮返回 null；请求路径零解码。
@@ -2477,6 +2518,9 @@ export function apply(ctx) {
             headerById.set(id, {
               parentSession: h.parentSession != null ? String(h.parentSession) : null,
               subagent: h.origin === 'subagent',
+              // 0.3+ 旁支：与子代理同样绑定源会话，但徽标分开。rewind 不打旗标
+              // （官方按普通会话列出），其 parentSession 边仍如实保留。
+              side: h.origin === 'side',
               delegationDepth: Number.isFinite(h.delegationDepth) ? h.delegationDepth : null,
               createdAt: typeof h.createdAt === 'number' ? h.createdAt : null,
             })
@@ -2517,10 +2561,11 @@ export function apply(ctx) {
           for (const id of purgedIds) {
             if (!persistedIds.has(id)) headerById.delete(id)
           }
-          // 子代理索引：parentSession → 直接子代理 id 列表（只收 origin==='subagent'）。
+          // 绑定子会话索引：parentSession → 直接子代理 / 旁支 id 列表
+          // （origin==='subagent' 或 'side'；rewind 按普通会话不入树）。
           const kidsOf = new Map()
           for (const [id, h] of headerById) {
-            if (!h.subagent || !h.parentSession) continue
+            if ((!h.subagent && !h.side) || !h.parentSession) continue
             if (!kidsOf.has(h.parentSession)) kidsOf.set(h.parentSession, [])
             kidsOf.get(h.parentSession).push(id)
           }
@@ -2537,6 +2582,7 @@ export function apply(ctx) {
               sessionId: id,
               parentSession: h.parentSession || null,
               delegationDepth: h.delegationDepth,
+              side: !!h.side,
               depth,
               createdAt: h.createdAt || null,
               sizeBytes: sizeById.has(id) ? sizeById.get(id) : null,

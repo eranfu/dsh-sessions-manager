@@ -43,9 +43,9 @@ To remove it: `dsh plugin --profile desktop remove dsh-sessions-manager`. No ses
 | Where | What's added |
 |---|---|
 | Sidebar session ⋯ menu | Mark unread, star / unstar, delete session |
-| Sidebar parent rows | A "▸ N" subagent folding badge, a green "⑂ 分支" badge |
-| Settings → 会话管理 | Session list with search, filters, details and batch actions |
-| Same panel → Recycle bin | Deleted sessions, restorable or purgeable |
+| Sidebar parent rows | A "▸ N" subagent/side folding badge, a green "⑂ 分支" badge, manual unread dot (blue) |
+| Settings → 会话管理 | Session list with search, filters, lineage grouping, stars & tags, presets, details and batch actions |
+| Same panel → Recycle bin | Disk usage breakdown, auto-archive rules, deleted sessions restorable or purgeable |
 
 ## Sidebar
 
@@ -67,13 +67,13 @@ DSH's sidebar deliberately doesn't render subagent rows. The plugin reads the of
 
 Child titles come from the official projection cache, and cold sessions are warmed in the background: a skeleton bar holds the space while warming, and the real title fills in on its own once warmup settles, so a row never stays stuck on half an id. Sessions that genuinely have no title (older runtimes without a warmup channel, or logs that never carried a title event) read "未命名 · short id", still distinguishable from each other, with the full id available on hover.
 
-Forked sessions carry a green "⑂ 分支" badge; hover to see which session they came from.
+Side conversations (`0.3+`, `origin: 'side'`) fold beneath their source parent with a "旁支" badge and cascade on delete/restore; rewind sessions (`origin: 'rewind'`) are treated as ordinary sessions. Forked sessions carry a green "⑂ 分支" badge; hover to see which session they came from.
 
 The sidebar only badges rows, it doesn't reorder them. Those rows are owned by the host's React tree, and rearranging things underneath it goes out of sync fast. For a grouped tree, use the settings panel.
 
 ### Titles on a cold start
 
-Sidebar titles aren't read from logs on the spot. Since `0.2.2` they come from the runtime's persisted projection cache, which reads the header and nothing else, so a historical session you never opened still shows its title. A genuine miss renders blank first and fills in from a background queue; once it lands, rows already on screen and the "⑂ 分支" chip's tooltip update themselves without waiting for a rebuild. On older runtimes the plugin corrects the cache from the latest `session/title` in the log, so a rename shows up without opening the session either.
+Sidebar titles aren't read from logs on the spot. Since `0.2.2` they come from the runtime's persisted projection cache (`sessionProjections.getProjectionsFromCache` on `0.3+`), which reads the header and nothing else, so a historical session you never opened still shows its title. A genuine miss renders blank first and fills in from a background queue; once it lands, rows already on screen and the "⑂ 分支" chip's tooltip update themselves without waiting for a rebuild. On older runtimes the plugin corrects the cache from the latest `session/title` in the log, so a rename shows up without opening the session either.
 
 ### Status dots
 
@@ -101,12 +101,12 @@ Search occupies the first row; press Esc to clear it. Workspace, tag, sort and g
 
 Expand a session to see:
 
-- disk usage
-- turns, steps, user / assistant message counts, tool calls, image attachments
-- tool-usage breakdown
-- search and fetch records
-- files touched by write / edit (paths that no longer exist on disk are filtered out)
-- lineage: parent, children, subagents
+- Disk usage
+- Turn, step, user/assistant message, tool call, and image attachment counts
+- Tool-usage distribution
+- Web search and fetch records
+- Files modified via `write` / `edit` (filtered to paths that still exist on disk)
+- Lineage links (parent, fork children, subagents, side conversations); rewind sessions (`origin: 'rewind'`) are annotated next to the parent as standalone sessions
 
 Two export buttons at the bottom. "Download raw log (ZIP)" goes straight to the official `session.export` endpoint, subsessions and attachments included; the button hides itself when the backend doesn't support it. "Export Markdown" renders the session into something readable: front matter, per-turn sections, user / assistant / tool-call summaries, with streaming deltas deduplicated.
 
@@ -219,17 +219,17 @@ The plugin hides empty rows in the sidebar, but **the current session is never h
 
 ## Compatibility
 
-Supports DSH `0.2.0` and later (`0.1.x` is no longer supported). Works on DSH Desktop and `dsh web` with the same host + client, and on macOS / Windows / Linux, anywhere DSH runs. The host is built as Node ESM targeting `node22`, the browser half is React, and neither depends on OS-specific APIs.
+Supports **DSH `0.2.0` and later** (tested on `0.2.2-rc.5` and `0.3.0-rc.4`), with client bundles compatible with both React 18 and React 19 runtimes, on both DSH Desktop and `dsh web` across macOS, Windows, and Linux.
 
 | Upstream runtime | Upstream verification | Baseline behavior (before this compatibility build) |
 |---|---|---|
-| `0.2.2-rc.5` / `rc.4` | verified | Upstream spent these two releases on model refusal handling, the default server-side search provider, and the LiveShare fix. Session format, the projection cache, `contextMenus`, and the design tokens are byte-identical, so no plugin behaviour changed. This version diffs all 88 runtime packages one by one: only 5 have real code changes (`dsh-base` composition defaults, `dsh-tool-web`, `dsh-tool-cordis` web API docs, `dsh-tmux-context`, `dsh-experimental-liveshare`), and none of them touch the session surface. Every in-code version assumption was re-checked too: cold titles still come from the official persisted projection cache, the blank-detection event allowlist still matches the official `KNOWN_SESSION_EVENT_TYPES` entry for entry, and the 1 s menu resolution budget with the duplicate-registration throw are both unchanged |
-| `0.2.2-rc.3` | verified | Left-nav icon uses the official `settings.section.icon` slot; menu resolution is synchronous with a pre-warmed snapshot (rc.3 gives async `resolve` a 1 s budget); duplicate registration guarded (rc.3 throws on the same id twice); design tokens moved to current names; blank detection covers the 0.2.2 state events; cold titles come from the official persisted projection cache (`sessionProjectionCache`, zero I/O), whose `blank` is used as a one-way pre-filter, and blank sidebar rows now match upstream by hiding everything except the current session |
-| `0.2.2-rc.1` | verified | Session menu moved to the official `contextMenus` data registration; delete also writes the native archive flag; `inject` keeps only packages that really exist |
-| `0.2.1-rc.2` | verified | Session format still v4; persistence became a cordis plugin (both shapes mount); sidebar wraps rows, folded counts calibrated from `sessionCount`; the empty-group container is the role-less `groupSection` |
-| `0.2.0-rc.1` / `rc.2` | verified | `ctx.sessions` became a data-stream service, opening a session goes through `uiWorkspace.openSession`; the active session is reported by the client heartbeat |
+| `0.3.x` | Full | React 19 client runtime; projection-cache reads via `sessionProjections.getProjectionsFromCache`; side conversations (`origin: 'side'`) folded and cascaded as bound children, rewind sessions (`origin: 'rewind'`) treated as ordinary sessions |
+| `0.2.2 – 0.2.x` | Full | Uses official `contextMenus` registration, `settings.section.icon` slot, and `sessionProjectionCache` for zero-I/O cold titles |
+| `0.2.0 – 0.2.1` | Basic | Falls back to DOM menu injection and log-based title correction; remaining actions are gated by capability probing |
 
-Unverified future runtimes get only the safely recognisable subset. The panel's own messages and the `/archived-sessions/capabilities` payload are what count, not whether a method happens to exist.
+> On unverified future runtimes, the plugin probes capabilities via `/archived-sessions/capabilities` and safely disables any operation whose underlying storage contracts cannot be verified.
+>
+> `0.1.x` is no longer supported. Side conversations are new in DSH 0.3: forked from a source session and bound to its lifecycle. The plugin gives them a dedicated badge, folding, cascade delete/restore, and lineage detail; rewind sessions are listed as ordinary sessions per upstream semantics and are never misclassified as branches or subagents. Hovering the version badge in the panel header reveals the active projection read face (`0.2` / `0.3`) for quick runtime-generation verification.
 
 ### Capability boundaries and the routes around them
 
