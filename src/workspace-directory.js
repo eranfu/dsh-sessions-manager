@@ -1,18 +1,34 @@
+// DSH 0.2/0.3 expose workspace.path directly; DSH 0.4 stores directories in
+// registry.environments and exposes entity.defaultEnvironmentId instead.
+export function workspaceMainDirectory(registry, workspace) {
+  if (!workspace) return null
+  if (typeof workspace.path === 'string' && workspace.path) return workspace.path
+  if (workspace.defaultEnvironmentId && registry?.environments && typeof registry.environments.mainDirectory === 'function') {
+    try {
+      const dir = registry.environments.mainDirectory(workspace.defaultEnvironmentId)
+      if (typeof dir === 'string' && dir) return dir
+    } catch {}
+  }
+  return null
+}
+
 // Workspace membership and a session's immutable creation directory are different
 // facts. The registry owns membership; a missing historical workspace is a hint,
 // never grounds to attach an unassigned session to a same-path workspace.
 export function workspaceAccount(registry) {
   const paths = new Set(), owners = new Map()
   for (const workspace of registry.list()) {
-    paths.add(workspace.path)
+    const dir = workspaceMainDirectory(registry, workspace)
+    if (dir) paths.add(dir)
     for (const id of workspace.sessionIds || []) owners.set(String(id), workspace)
   }
   return {
     owners,
     describe(id, cwd) {
       const owner = owners.get(id)
+      const ownerPath = workspaceMainDirectory(registry, owner)
       const gone = !owner && !!cwd && !paths.has(cwd)
-      return { workspacePath: owner?.path ?? (gone ? cwd : null), workspaceTitle: owner?.title || null,
+      return { workspacePath: ownerPath ?? (gone ? cwd : null), workspaceTitle: owner?.title || null,
         workspaceGone: gone, hasWorkspace: !!owner || gone }
     },
   }

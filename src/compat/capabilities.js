@@ -45,6 +45,22 @@ export function detectCapabilities({ persistence, workspaceRegistry }) {
     && typeof persistence.root === 'string' && persistence.root.length > 0)
   const canVerifyExistence = !!(handleApi
     || (persistence && typeof persistence.stat === 'function'))
+  // 0.4 撤掉了 headers / sessionPaths / replaceHeaderIndex 这三个内部字段：
+  // 归属改由 resolveBySession 查询、entity.attachSession 写入。两代归属模型
+  // 并行识别，供归档/恢复/回收站删除路径选择对应原生 API。
+  const legacyWorkspaceInternals = !!(workspaceRegistry
+    && workspaceRegistry.headers && workspaceRegistry.sessionPaths
+    && typeof workspaceRegistry.replaceHeaderIndex === 'function')
+  const workspaceSample = (() => {
+    try {
+      if (!workspaceRegistry || typeof workspaceRegistry.list !== 'function') return null
+      return workspaceRegistry.list()[0] || null
+    } catch { return null }
+  })()
+  const byIdWorkspaceOwnership = !!(workspaceRegistry
+    && typeof workspaceRegistry.get === 'function'
+    && typeof workspaceRegistry.resolveBySession === 'function'
+    && (!workspaceSample || typeof workspaceSample.attachSession === 'function'))
 
   const rootReason = '无法从当前 DSH 后端确认会话存储根目录，已停止该操作以保护数据安全'
   const matrix = {
@@ -77,6 +93,9 @@ export function detectCapabilities({ persistence, workspaceRegistry }) {
 
   return {
     persistence: handleApi ? 'session-handle' : 'unsupported',
+    // 'path' = 0.3 的 headers/sessionPaths 归属；'id' = 0.4 的 resolveBySession
+    // 归属；null = 两代都没有，移动不可用。
+    workspaceOwnership: byIdWorkspaceOwnership ? 'id' : legacyWorkspaceInternals ? 'path' : null,
     actions: matrix,
   }
 }
