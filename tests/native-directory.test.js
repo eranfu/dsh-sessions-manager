@@ -136,3 +136,94 @@ test('an asynchronous boundary cannot publish a frame after its source changes o
     assert.equal(f.lists(), 0, mode); assert.deepEqual(f.stats, [], mode); assert.deepEqual(f.projected, [], mode)
   }
 })
+
+test('history archive order, subagent inheritance, rewind boundary and zero-decode lineage preserve default archive isolation', async () => {
+  const snapshots = [
+    { revision: 'r1', sizeBytes: 24000, header: { id: 'active-root', cwd: '/ws', createdAt: 1700500000000 } },
+    { revision: 'r2', sizeBytes: 18000, header: { id: 'active-sub', cwd: '/ws', createdAt: 1700500100000, parentSession: 'active-root', origin: 'subagent' } },
+    { revision: 'r3', sizeBytes: 24000, header: { id: 'archived-today', cwd: '/ws', createdAt: 1700400000000 } },
+    { revision: 'r4', sizeBytes: 30000, header: { id: 'archived-old', cwd: '/ws', createdAt: 1699200000000 } },
+    { revision: 'r5', sizeBytes: 18000, header: { id: 'archived-sub', cwd: '/ws', createdAt: 1699200100000, parentSession: 'archived-old', origin: 'subagent' } },
+    { revision: 'r6', sizeBytes: 18000, header: { id: 'archived-nested', cwd: '/ws', createdAt: 1699200200000, parentSession: 'archived-sub', origin: 'subagent' } },
+    { revision: 'r7', sizeBytes: 22000, header: { id: 'rewind-active', cwd: '/ws', createdAt: 1700600000000, parentSession: 'archived-old', origin: 'rewind' } },
+    { revision: 'r8', sizeBytes: 18000, header: { id: 'rewind-sub', cwd: '/ws', createdAt: 1700600100000, parentSession: 'rewind-active', origin: 'subagent' } },
+  ]
+  const routes = new Map()
+  const listeners = new Map()
+  let lists = 0
+  const w = {
+    archivedSessionIds: ['archived-today', 'archived-old'],
+    list: () => [{ id: 'ws1', path: '/ws', title: 'WS', sessionIds: ['active-root', 'active-sub', 'archived-today', 'archived-old', 'archived-sub', 'archived-nested', 'rewind-active', 'rewind-sub'] }],
+  }
+  apply({
+    workspaceRegistry: w,
+    get: () => null,
+    effect: fn => fn(),
+    on(event, handler) {
+      listeners.set(event, handler)
+      return () => listeners.delete(event)
+    },
+    storageDomain: { get() { throw new Error('native archive must not access legacy storage') } },
+    webServer: { register(route) { routes.set(route.path, route.handler); return () => {} } },
+    sessionPersistence: {
+      async list() { lists++; return snapshots },
+      async stat(id) { return snapshots.find(s => s.header.id === id) || null },
+    },
+    sessionQuery: {
+      async readTitleSnapshots(ids) { return ids.map(id => ({ title: { title: 'title:' + id } })) },
+    },
+  })
+  const call = async (name, body = {}) => {
+    let status, value
+    await routes.get('/archived-sessions/' + name)(Readable.from([Buffer.from(JSON.stringify(body))]), {
+      writeHead(code) { status = code }, end(data) { value = JSON.parse(data) },
+    })
+    return { status, value }
+  }
+
+  const onEvent = listeners.get('session/event')
+  assert.equal(typeof onEvent, 'function')
+  onEvent({ id: 'archived-old', header: snapshots[3].header }, { type: 'session/title', data: { title: 'leaked-root' } })
+  onEvent({ id: 'archived-sub', header: snapshots[4].header }, { type: 'session/title', data: { title: 'leaked-sub' } })
+  onEvent({ id: 'active-root', header: snapshots[0].header }, { type: 'session/title', data: { title: 'live-active' } })
+
+  const side = await call('sidebar-state')
+  assert.equal(side.status, 200)
+  assert.deepEqual(side.value.visibleSessionIds, ['active-root', 'active-sub', 'rewind-active', 'rewind-sub'])
+  assert.equal(side.value.titles['archived-old'], undefined)
+  assert.equal(side.value.titles['archived-sub'], undefined)
+  assert.equal(side.value.titles['active-root'], 'live-active')
+  assert.equal(lists, 0)
+
+  const defaultSessions = await call('sessions')
+  assert.equal(defaultSessions.status, 200)
+  assert.deepEqual(defaultSessions.value.items.map(x => x.sessionId), ['active-root', 'active-sub', 'rewind-active', 'rewind-sub'])
+  assert.equal(defaultSessions.value.items.find(x => x.sessionId === 'active-sub').lineage.origin, 'subagent')
+  assert.equal(lists, 0)
+
+  const archivedOnly = await call('list')
+  assert.equal(archivedOnly.status, 200)
+  assert.deepEqual(archivedOnly.value.items.map(x => [x.sessionId, x.archivedOrder]), [
+    ['archived-old', 1],
+    ['archived-today', 0],
+  ])
+
+  const history = await call('sessions', { includeArchived: true })
+  assert.equal(history.status, 200)
+  const byId = Object.fromEntries(history.value.items.map(x => [x.sessionId, x]))
+  assert.equal(byId['archived-today'].archived, true)
+  assert.equal(byId['archived-today'].directlyArchived, true)
+  assert.equal(byId['archived-today'].archivedOrder, 0)
+  assert.equal(byId['archived-old'].archived, true)
+  assert.equal(byId['archived-old'].directlyArchived, true)
+  assert.equal(byId['archived-old'].archivedOrder, 1)
+  assert.equal(byId['archived-sub'].archived, true)
+  assert.equal(byId['archived-sub'].directlyArchived, false)
+  assert.equal(byId['archived-sub'].archivedOrder, 1)
+  assert.equal(byId['archived-sub'].lineage.origin, 'subagent')
+  assert.equal(byId['archived-nested'].archived, true)
+  assert.equal(byId['archived-nested'].archivedOrder, 1)
+  assert.equal(byId['rewind-active'].archived, false)
+  assert.equal(byId['rewind-sub'].archived, false)
+  assert.equal(byId['active-sub'].archived, false)
+})

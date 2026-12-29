@@ -63,6 +63,67 @@ export function effectiveTitleOf(item, authoritativeTitles) {
   return auth ? String(auth) : ''
 }
 
+// [Breach eranfu 2026-12-29 +08:00] 面板打开或切换到「已归档」时，会话列表请求（/sessions）先于
+// 侧栏状态请求（/sidebar-state）返回，且侧栏状态出于归档隔离默认不包含已归档会话及其子代理。
+// 若只依赖 /sidebar-state 构建血缘表，首帧及历史视图下所有子代理都会缺失血缘标记并混入顶层计数。
+// 这里把 /sessions 随行返回的零解码头部血缘与 /sidebar-state 的空白精判结论合并，确保首帧与历史视图
+// 都能立即识别子代理/旁支/分支，同时保留 /sidebar-state 对可见会话空白标记（empty）的覆盖。
+export function mergeSessionLineage(sessions, sidebarLineage) {
+  const out = {}
+  if (Array.isArray(sessions)) {
+    for (const item of sessions) {
+      if (!item || item.sessionId == null || !item.lineage || typeof item.lineage !== 'object') continue
+      const id = String(item.sessionId)
+      out[id] = {
+        origin: item.lineage.origin ?? null,
+        parentSession: item.lineage.parentSession ?? null,
+        delegationDepth: item.lineage.delegationDepth ?? 0,
+        empty: null,
+      }
+    }
+  }
+  if (sidebarLineage && typeof sidebarLineage === 'object') {
+    for (const [id, info] of Object.entries(sidebarLineage)) {
+      if (!info || typeof info !== 'object') continue
+      const prev = out[id]
+      out[id] = prev ? { ...prev, ...info } : info
+    }
+  }
+  return out
+}
+
+// [Breach eranfu 2026-12-29 +08:00] 用户刚归档一个创建于十几天前的长期会话后，切到「已归档」想恢复时，
+// 旧排序按创建时间把该会话排到了十几天前的位置。DSH 的 archivedSessionIds 按归档动作先后追加到队尾，
+// 因此在「已归档」视图下，「排序：最新 / 最早」改为按 archivedOrder（归档先后序号）降序 / 升序排列；
+// 同一归档批次内直接被用户归档的父会话（directlyArchived）排在继承归档状态的派生分支前面，
+// 缺失归档序号或序号相同时再回退到创建时间与 sessionId 决胜。其余视图保持按创建时间或标题排序。
+export function comparePanelSessions(a, b, { filter = 'all', sortBy = 'newest', authoritativeTitles } = {}) {
+  const idA = String((a && a.sessionId) ?? '')
+  const idB = String((b && b.sessionId) ?? '')
+  if (sortBy === 'title') {
+    return effectiveTitleOf(a, authoritativeTitles).localeCompare(effectiveTitleOf(b, authoritativeTitles), 'zh-CN')
+      || idA.localeCompare(idB)
+  }
+  if (filter === 'archived') {
+    const hasA = Number.isFinite(a && a.archivedOrder)
+    const hasB = Number.isFinite(b && b.archivedOrder)
+    if (hasA || hasB) {
+      if (hasA !== hasB) return hasA ? -1 : 1
+      const diff = sortBy === 'oldest'
+        ? Number(a.archivedOrder) - Number(b.archivedOrder)
+        : Number(b.archivedOrder) - Number(a.archivedOrder)
+      if (diff !== 0) return diff
+      const directDiff = sortBy === 'oldest'
+        ? Number(!!(a && a.directlyArchived)) - Number(!!(b && b.directlyArchived))
+        : Number(!!(b && b.directlyArchived)) - Number(!!(a && a.directlyArchived))
+      if (directDiff !== 0) return directDiff
+    }
+  }
+  const timeDiff = sortBy === 'oldest'
+    ? Number((a && a.createdAt) || 0) - Number((b && b.createdAt) || 0)
+    : Number((b && b.createdAt) || 0) - Number((a && a.createdAt) || 0)
+  return timeDiff || idA.localeCompare(idB)
+}
 // 收藏过滤：返回已收藏子集。star 是用户标记，与 DSH 的活动/归档状态正交
 // （可叠加），所以这里不做任何状态联合判断，只认 starred 字段。
 export function starredOf(items) {
@@ -495,9 +556,13 @@ export function matchWorkspaceFilter(item, workspaceFilter = 'all') {
   if (sel === 'all') return true
   const it = item && typeof item === 'object' ? item : {}
   const path = typeof it.workspacePath === 'string' ? it.workspacePath : ''
-  const hasPath = typeof it.hasWorkspace === 'boolean' ? it.hasWorkspace : !!path
+  const id = typeof it.workspaceId === 'string' ? it.workspaceId : ''
+  const hasPath = typeof it.hasWorkspace === 'boolean' ? it.hasWorkspace : (!!path || !!id)
   if (sel === WS_UNGROUPED) return !hasPath
   if (sel === WS_GONE) return hasPath && !!it.workspaceGone
+  // 0.4 的筛选项是 workspaceId（同一主目录下可以有多个工作区，按 path 会串）；
+  // 老版本没有 id，继续按 path 匹配。
+  if (id) return id === sel
   return path === sel
 }
 

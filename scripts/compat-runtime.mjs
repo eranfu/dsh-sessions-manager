@@ -350,9 +350,22 @@ try {
             const global0 = c.storageDomain.get('workspace').global.get()
             check('domain: global carries archivedSessionIds (schema 校验通过)',
               Array.isArray(global0.archivedSessionIds), Object.keys(global0))
+            // 0.4 工作区以 id + defaultEnvironmentId 为身份，path 由 environments 派生；
+            // 旧运行时仍直接暴露 path。两种形态都验证真实实体，不拿旧字段硬套。
+            const registryList = registry.list()
+            const registryOwner = typeof registry.resolveBySession === 'function' ? registry.resolveBySession(sidA) : null
+            const registryPaths = []
+            for (const entity of registryList) {
+              const derived = entity.path !== undefined ? entity.path
+                : (registry.environments && typeof registry.environments.mainDirectory === 'function'
+                  ? await registry.environments.mainDirectory(entity.defaultEnvironmentId) : undefined)
+              registryPaths.push(derived)
+            }
+            const idOwnership = typeof registry.resolveBySession === 'function'
+              && !!(registry.environments && typeof registry.environments.mainDirectory === 'function')
             check('registry: real entities built from the durable order',
-              registry.list().length >= 1 && registry.list().some((e) => e.path === wsA),
-              registry.list().map((e) => e.path))
+              registryList.length >= 1 && (!!registryOwner || registryPaths.includes(wsA)),
+              { paths: registryPaths, ownedById: !!registryOwner })
 
             // 挂载被测插件（真栈）：webServer / storageDomain / workspaceRegistry
             // / sessionQuery 全部来自真实服务。

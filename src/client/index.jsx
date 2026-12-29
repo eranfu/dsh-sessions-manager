@@ -11,7 +11,7 @@
  */
 
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { cancelQueueItem, queueIdentity, readMenuStar, sidebarProjection, pruneTree, PANEL_RENDER_STEP, rangeSelectIds, visibleSlice, aliveSessionCount, applyTagFilter, cascadeNoun, collapsedVisibleTotal, countRenderedVisible, deriveKidsByParent, deriveKidsKindByParent, effectiveTitleOf, filterShapeFromSaved, filterSnapshotOf, foldBranches, foldOrphanSubagents, foldSubagents, isBoundChildInfo, kidsBadgeA11y, kidsKindOf, matchWorkspaceFilter, MENU_ICON_KEYS, openSubagentToast, overflowPlan, pathTail, STAR_PATH, remainingRows, shortId, shouldHideEmptyGroup, sidebarWatchNeedsRebind, STAR_ICON_KEYS, starMenuIconKey, starMenuLabel, starredOf, subRowLabel, subRowStaggerMs, subTreeHasColdTitle, subTreeWarming, tagDeleteConfirm, titleBackfillDecision, toastDurationFor, unreadMenuIconKey, WS_GONE, WS_UNGROUPED } from './logic.js'
+import { cancelQueueItem, queueIdentity, readMenuStar, sidebarProjection, pruneTree, PANEL_RENDER_STEP, rangeSelectIds, visibleSlice, aliveSessionCount, applyTagFilter, cascadeNoun, collapsedVisibleTotal, comparePanelSessions, countRenderedVisible, deriveKidsByParent, deriveKidsKindByParent, effectiveTitleOf, filterShapeFromSaved, filterSnapshotOf, foldBranches, foldOrphanSubagents, foldSubagents, isBoundChildInfo, kidsBadgeA11y, kidsKindOf, matchWorkspaceFilter, MENU_ICON_KEYS, mergeSessionLineage, openSubagentToast, overflowPlan, pathTail, STAR_PATH, remainingRows, shortId, shouldHideEmptyGroup, sidebarWatchNeedsRebind, STAR_ICON_KEYS, starMenuIconKey, starMenuLabel, starredOf, subRowLabel, subRowStaggerMs, subTreeHasColdTitle, subTreeWarming, tagDeleteConfirm, titleBackfillDecision, toastDurationFor, unreadMenuIconKey, WS_GONE, WS_UNGROUPED } from './logic.js'
 
 export const inject = ['slots']
 
@@ -523,6 +523,8 @@ function installSettingsNavIcons(ctx) {
   })
 }
 
+const BUSY_CODE = 'DSM_SESSION_BUSY'
+
 function SessionPanel() {
   const [snapshot, setSnapshot] = useState(null)
   const [partial, setPartial] = useState(false)
@@ -554,6 +556,7 @@ function SessionPanel() {
   const [confirmBatch, setConfirmBatch] = useState(false)
   const [busy, setBusy] = useState(null)
   const [error, setError] = useState(null)
+  const [retry, setRetry] = useState(null)
   const [toast, setToast] = useState(null)
   const [trash, setTrash] = useState([])
   const [queueOpen, setQueueOpen] = useState(false)
@@ -1083,6 +1086,7 @@ function SessionPanel() {
   const refresh = () => {
     const request = ++panelRequest.current
     setError(null)
+    setRetry(null)
     Promise.all([
       postJSON('/archived-sessions/sessions', history ? { includeArchived: true } : {}),
       postJSON('/archived-sessions/workspaces', {}),
@@ -1231,10 +1235,15 @@ function SessionPanel() {
   // 而是父会话的下属。先前它们以顶层行的形式混进「活动 / 全部」，一个重度的
   // 多代理工作日能攒出上百个「(无标题)」——计数、全选、批量操作全被它们污染。
   // 这里统一判定，表格计数与顶层行都用它排除；它们只出现在父会话的折叠徽标里。
+  // [Breach eranfu 2026-12-29 +08:00] 切换到「已归档」时 /sidebar-state 因归档隔离不返回历史子代理血缘，
+  // 且「平铺」模式下旧 topOnly 把几百个子代理算进顶层「活动 / 已归档」计数。
+  // 这里优先合并 /sessions 随行带回的零解码头部血缘，并在平铺与血缘两种模式下统一将绑定子会话
+  // （subagent / side）排除出顶层计数并折叠在父会话下；「平铺」仅展开普通分支组，与 DSH 原生侧栏一致。
+  const effectiveLineage = useMemo(() => mergeSessionLineage(sessions, lineage), [sessions, lineage])
   const isSubagentItem = useCallback((item) => {
-    const li = item ? lineage[String(item.sessionId)] : null
+    const li = item ? effectiveLineage[String(item.sessionId)] : null
     return isBoundChildInfo(li)
-  }, [lineage])
+  }, [effectiveLineage])
   // 列表管线仍要拿到子代理行（折叠判定要用它们挂到父会话下），所以保留一份
   // 未过滤的集合；只有「计数 / 顶层行 / 全选」用 topOnly。
   const { archivedAll, activeAll, starredAll, emptyAll } = useMemo(() => ({
@@ -1243,16 +1252,14 @@ function SessionPanel() {
     starredAll: starredOf(sessions),
     // issue #6 之三：空白会话单分一类。空白判定来自宿主血缘快照（sizeBytes 阈值
     // 实测校准），与侧栏「空白」标记同源——两处永远不会各说各话。
-    emptyAll: sessions ? sessions.filter((x) => { const li = lineage[String(x.sessionId)]; return !!(li && li.empty) }) : [],
-  }), [sessions, lineage])
-  // 血缘分组开着时，计数只算「能作为一行被操作的会话」。平铺模式保持原样
-  // （用户显式选择与 DSH 原生一致的平铺视图）。
-  const topOnly = useCallback((arr) => (groupByLineage ? arr.filter((x) => !isSubagentItem(x)) : arr), [groupByLineage, isSubagentItem])
+    emptyAll: sessions ? sessions.filter((x) => { const li = effectiveLineage[String(x.sessionId)]; return !!(li && li.empty) }) : [],
+  }), [sessions, effectiveLineage])
+  const topOnly = useCallback((arr) => arr.filter((x) => !isSubagentItem(x)), [isSubagentItem])
   const archivedList = useMemo(() => topOnly(archivedAll), [topOnly, archivedAll])
   const activeList = useMemo(() => topOnly(activeAll), [topOnly, activeAll])
   const starredList = useMemo(() => topOnly(starredAll), [topOnly, starredAll])
   const emptyList = useMemo(() => topOnly(emptyAll), [topOnly, emptyAll])
-  // 「全部」计数：血缘分组下同样只算能作为一行的会话（子代理在父行徽标里）。
+  // 「全部」计数：同样只算能作为顶层一行被操作的会话（子代理在父行徽标里）。
   const totalTopCount = useMemo(() => topOnly(sessions || []).length, [topOnly, sessions])
   const list = useMemo(() => {
     if (filter === 'trash') return []
@@ -1272,11 +1279,7 @@ function SessionPanel() {
       // 预热补齐但面板未刷新时也能按关键词搜到。
       return [effectiveTitleOf(item, dsmAuthoritativeTitles), item.sessionId, item.workspaceTitle, item.workspacePath].some((value) => String(value || '').toLocaleLowerCase().includes(needle))
     })
-    return [...filtered].sort((a, b) => {
-      if (sortBy === 'oldest') return Number(a.createdAt || 0) - Number(b.createdAt || 0)
-      if (sortBy === 'title') return effectiveTitleOf(a, dsmAuthoritativeTitles).localeCompare(effectiveTitleOf(b, dsmAuthoritativeTitles), 'zh-CN')
-      return Number(b.createdAt || 0) - Number(a.createdAt || 0)
-    })
+    return [...filtered].sort((a, b) => comparePanelSessions(a, b, { filter, sortBy, authoritativeTitles: dsmAuthoritativeTitles }))
   }, [sessions, archivedAll, activeAll, starredAll, emptyAll, filter, query, workspaceFilter, sortBy, tagFilter, tagsReady])
   const selIds = Object.keys(selected).filter((k) => selected[k])
   // 「回收站」是独立视图，不共用会话列表。
@@ -1284,28 +1287,22 @@ function SessionPanel() {
 
   // 血缘分组：把绑定子会话（origin === 'subagent' | 'side'，0.3+ 含旁支）挂到
   // 父会话卡片下（可嵌套到孙代）。父会话不在当前列表里（被筛选掉 / 已删除 /
-  // 跨组）时子会话保持顶层，保证「搜得到就一定看得见」，不会因为折叠而消失。
-  // 3.7.0 分支聚拢：先子代理折叠、后分支聚拢（foldBranches 的输入契约——顺序反了
-  // 会让分支父行的子代理变孤儿弹回顶层）。链式分支拍平进同一组；缺失父出
-  // 「来源：<短ID>」合成头；「一行不丢」由纯函数守恒不变量保证。
+  // 跨组）时收进「未归属子代理」卡片；平铺模式仅跳过普通分支聚拢，绑定子会话仍归属父卡片。
   const { topList, kidsOf, foldedCount, branchGroupsOf, branchFolded, branchGroupCount, orphanSubagents } = useMemo(() => {
-    if (!groupByLineage) return { topList: list, kidsOf: new Map(), foldedCount: 0, branchGroupsOf: new Map(), branchFolded: 0, branchGroupCount: 0, orphanSubagents: [] }
-    const kids = foldSubagents(list, lineage)
-    const br = foldBranches(kids.topList, lineage)
-    // issue #18 第 1 条：分支聚拢不会动子代理（branchParentOf 明确挡掉），所以
-    // 走到这里还留在顶层的子代理 = 父会话不在当前列表（已删除 / 已归档 / 被筛选）。
-    // 它们先前就地平铺成「(无标题)」行；现在收进一张「未归属子代理」卡片，
-    // 既不污染列表，也不会丢（展开仍可打开 / 归档 / 删除）。
-    const { rows, orphans } = foldOrphanSubagents(br.topList, lineage)
+    const kids = foldSubagents(list, effectiveLineage)
+    const br = groupByLineage
+      ? foldBranches(kids.topList, effectiveLineage)
+      : { topList: kids.topList, branchGroupsOf: new Map(), foldedCount: 0, groupCount: 0 }
+    const { rows, orphans } = foldOrphanSubagents(br.topList, effectiveLineage)
     return { topList: rows, kidsOf: kids.kidsOf, foldedCount: kids.foldedCount, branchGroupsOf: br.branchGroupsOf, branchFolded: br.foldedCount, branchGroupCount: br.groupCount, orphanSubagents: orphans }
-  }, [list, lineage, groupByLineage])
+  }, [list, effectiveLineage, groupByLineage])
   // 折叠汇总文案的名词：纯子代理 / 纯旁支 / 混合（0.3+）。
   const foldedNoun = useMemo(() => {
     const all = []
     for (const kids of kidsOf.values()) all.push(...kids)
-    const kind = kidsKindOf(all, lineage)
+    const kind = kidsKindOf(all, effectiveLineage)
     return kind === 'side' ? '旁支' : kind === 'mixed' ? '子会话' : '子代理'
-  }, [kidsOf, lineage])
+  }, [kidsOf, effectiveLineage])
   const { items: visibleTopList, hasMore: hasMoreRows, remaining: remainingRowCount } = useMemo(
     () => visibleSlice(topList, renderLimit),
     [topList, renderLimit],
@@ -1345,11 +1342,10 @@ function SessionPanel() {
   //                  标记（贴在卡片底部会显得像多出的一块，没有归属）；
   //   renderKids  —— 展开时的子列表，用竖线挂在父卡片内容左边缘下方。
   const kidsBadge = (sessionId) => {
-    if (!groupByLineage) return null
     const kids = kidsOf.get(String(sessionId)) || []
     if (!kids.length) return null
     const open = !!openKids[sessionId] || kidsHit(sessionId)
-    const kind = kidsKindOf(kids, lineage)
+    const kind = kidsKindOf(kids, effectiveLineage)
     const noun = kind === 'side' ? '旁支' : kind === 'mixed' ? '子会话' : '子代理'
     return (
       <button
@@ -1375,7 +1371,7 @@ function SessionPanel() {
   const delCascade = useMemo(() => {
     if (!delTarget) return { count: 0, hasSide: false }
     const childMap = new Map()
-    for (const [id, li] of Object.entries(lineage || {})) {
+    for (const [id, li] of Object.entries(effectiveLineage || {})) {
       if (!isBoundChildInfo(li) || !li.parentSession) continue
       const p = String(li.parentSession)
       if (!childMap.has(p)) childMap.set(p, [])
@@ -1390,27 +1386,27 @@ function SessionPanel() {
       for (const kid of childMap.get(cur) || []) {
         if (seen.has(kid)) continue
         seen.add(kid); n++; queue.push(kid)
-        const li = lineage[kid]
+        const li = effectiveLineage[kid]
         if (li && li.origin === 'side') hasSide = true
       }
     }
     return { count: n, hasSide }
-  }, [delTarget, lineage])
+  }, [delTarget, effectiveLineage])
   const delCascadeCount = delCascade.count
   // 未归属卡片的构成名词：纯子代理 / 纯旁支 / 混合（0.3+）。
   const orphanNoun = useMemo(() => {
-    const kind = kidsKindOf(orphanSubagents, lineage)
+    const kind = kidsKindOf(orphanSubagents, effectiveLineage)
     return kind === 'side' ? '旁支' : kind === 'mixed' ? '子会话' : '子代理'
-  }, [orphanSubagents, lineage])
+  }, [orphanSubagents, effectiveLineage])
   const branchBadge = (sessionId) => {
-    const li = lineage[String(sessionId)]
+    const li = effectiveLineage[String(sessionId)]
     if (isBoundChildInfo(li) || !li || !li.parentSession) return null
     const parent = sessionsById.get(String(li.parentSession))
     const label = parent && parent.title ? `分支于：${parent.title}` : `分支会话（来源：${shortId(li.parentSession)}）`
     return <span className="dsm-branch-chip" title={label}>⑂ 分支</span>
   }
   const emptyBadge = (sessionId) => {
-    const li = lineage[String(sessionId)]
+    const li = effectiveLineage[String(sessionId)]
     if (!li || !li.empty) return null
     return <span className="dsm-empty-chip" title="无内容的空白会话">空白</span>
   }
@@ -1440,7 +1436,7 @@ function SessionPanel() {
     return (
       <div className="dsm-kids">
         {kids.map((k) => {
-          const li = lineage[String(k.sessionId)]
+          const li = effectiveLineage[String(k.sessionId)]
           const isSide = !!(li && li.origin === 'side')
           const rowNoun = isSide ? '旁支' : '子代理'
           return (
@@ -1715,14 +1711,17 @@ function SessionPanel() {
           setError(`${msg}。这条记录可在校验后用「仅移除记录」清理，不会删除任何文件。`)
           return
         }
+        // 写句柄仍被占用时，服务端已经尝试释放驻留 Agent；还失败就允许原样
+        // 重试本条——3.10.0 之前这里只 setError，重试按钮拿到空 retry 只会刷新
+        // 列表，点了等于没点（PR #38）。
+        setRetry(e && e.code === BUSY_CODE ? { run: () => purgeTrash(sid) } : null)
         setError(msg)
       })
   }
-  const purgeAllTrash = () => {
-    if (trashBusy || !trash.length) return
-    setTrashBusy('__all')
-    const all = trash.map((t) => t.sessionId)
-    postJSON('/archived-sessions/trash/purge-many', { sessionIds: all })
+  const purgeTrashIds = (ids, label) => {
+    if (trashBusy || !ids.length) return
+    setTrashBusy(label)
+    postJSON('/archived-sessions/trash/purge-many', { sessionIds: ids })
       .then((result) => {
         setTrashBusy(null)
         const rows = result.results || []
@@ -1732,10 +1731,17 @@ function SessionPanel() {
         loadTrash()
         if (failed.length) {
           const first = failed[0]
+          // 只有「写句柄被占用」还有重试意义；日志缺失那类要走「仅移除记录」。
+          const busyIds = failed.filter((item) => item.code === BUSY_CODE).map((item) => item.sessionId)
+          setRetry(busyIds.length ? { run: () => purgeTrashIds(busyIds, '__retry') } : null)
           setError(`清理完成 ${succeeded.length} 条，失败 ${failed.length} 条：${first.error || first.sessionId}`)
         } else showToast('已清空回收站')
       })
       .catch((e) => { setTrashBusy(null); setError(String((e && e.message) || e)) })
+  }
+  const purgeAllTrash = () => {
+    if (trashBusy || !trash.length) return
+    purgeTrashIds(trash.map((t) => t.sessionId), '__all')
   }
 
   const doBatch = (action) => {
@@ -1753,7 +1759,7 @@ function SessionPanel() {
         const cascaded = Number((r && r.cascaded) || 0)
         const cascadedIds = ((r && r.results) || []).flatMap((x) => (x && x.cascadedIds) || [])
         setSessions(null); dsmInvalidateSidebar()
-        showToast(`已处理 ${n} 个会话${cascaded ? `（连同 ${cascaded} 个${cascadeNoun(lineage, cascadedIds)}会话）` : ''}`)
+        showToast(`已处理 ${n} 个会话${cascaded ? `（连同 ${cascaded} 个${cascadeNoun(effectiveLineage, cascadedIds)}会话）` : ''}`)
         refresh()
       })
       .catch((e) => { setBusy(null); setConfirmBatch(false); setError(String((e && e.message) || e)) })
@@ -1907,8 +1913,13 @@ function SessionPanel() {
           <button
             type="button"
             className="archv-errretry"
-            title="重新加载会话列表" onClick={refresh}
-          >重新加载</button>
+            title={retry ? '把刚才失败的操作原样再做一次（例如先切走被占用的会话后重试）' : '重新加载会话列表'}
+            onClick={() => {
+              const run = retry && retry.run
+              setRetry(null)
+              if (run) run(); else refresh()
+            }}
+          >{retry ? '重试' : '重新加载'}</button>
           {history && <button type="button" className="archv-btn" onClick={() => setFilter('all')}>返回当前会话列表</button>}
         </div>
       )}
@@ -2140,10 +2151,10 @@ function SessionPanel() {
                         完全没有路径 = 未分组；有路径但已不在注册表 = 工作区已删。 */}
                     <option value={WS_UNGROUPED}>未分组</option>
                     <option value={WS_GONE}>工作区已删</option>
-                    {workspaces.map((w) => <option key={w.workspaceId} value={w.path}>{w.title}</option>)}
+                    {workspaces.map((w) => <option key={w.workspaceId} value={w.workspaceId}>{w.title}{w.path ? ' · ' + w.path : ''}</option>)}
                     {/* 已存筛选可能指向已删除的工作区：补一个兜底 option，select 永不显示空白。
                         两个哨兵不是路径，不能走这条兜底（否则会渲染成「已删工作区 · ?」）。 */}
-                    {workspaceFilter !== 'all' && workspaceFilter !== WS_UNGROUPED && workspaceFilter !== WS_GONE && !workspaces.some((w) => w.path === workspaceFilter) && (
+                    {workspaceFilter !== 'all' && workspaceFilter !== WS_UNGROUPED && workspaceFilter !== WS_GONE && !workspaces.some((w) => w.workspaceId === workspaceFilter) && (
                       <option value={workspaceFilter}>已删工作区 · {pathName(workspaceFilter) || '?'}</option>
                     )}
                   </select>
@@ -2171,7 +2182,7 @@ function SessionPanel() {
                 </div>
                 <div className="sess-field">
                   <label className="archv-sr" htmlFor="dsm-group">分组</label>
-                  <select id="dsm-group" value={groupByLineage ? 'lineage' : 'flat'} onChange={(e) => setGroupByLineage(e.target.value === 'lineage')} title="血缘分组：子代理/旁支折叠、分支聚拢成组；平铺：与 DSH 原生一致，全部并列">
+                  <select id="dsm-group" value={groupByLineage ? 'lineage' : 'flat'} onChange={(e) => setGroupByLineage(e.target.value === 'lineage')} title="血缘分组：分支聚拢成组，子代理/旁支折叠在父会话下；平铺：与 DSH 原生一致，普通会话与分支并列平铺（子代理/旁支仍归属父会话）">
                     <option value="lineage">分组：血缘</option>
                     <option value="flat">分组：平铺</option>
                   </select>

@@ -209,12 +209,12 @@ The plugin hides empty rows in the sidebar, but **the current session is never h
 ## Known limitations
 
 - **Rolling the runtime back makes recently opened sessions unreadable.** Log migration is one-way: once a session has been opened on a newer runtime, an older one has no decoder for it. Back up `~/.dsh/sessions` before a rollback. Migration keeps the original files, so a session directory legitimately holds `session.jsonl.zstd` next to a higher-generation `session.vN.jsonl.zstd`; the plugin reads the highest generation actually on disk.
-- **Corrupted old logs can't be repaired.** The runtime migrates supported old logs only, and refuses unknown events or damaged data without repairing anything. Those sessions surface as `SessionFormatUnsupportedMigrationError` or `SessionFormatError`. The plugin has no repair path and reports what it sees.
+- **Corrupted old logs can't be repaired.** Unknown events or damaged data fail explicitly and are protected from empty-session classification without attempting repairs.
 - **The sidebar doesn't reorder.** Subagent rows are injected, not sorted into a new tree. See above.
-- **Empty detection leans conservative.** Decode failures count as non-empty, which is deliberate, so the Empty view may miss a few genuinely empty sessions.
+- **Empty detection leans conservative.** Decode failures count as non-empty, and empty-session inspection, details, and export verify JSONL/zstd integrity.
 - **Deleting also writes DSH's native archive.** It's what keeps DSH's own ledger in agreement and stops sessions from coming back after you uninstall. If you want one gone for good, purge it from the recycle bin.
 - **Stars, tags and presets are per machine.** They live in the local DSH data directory and don't sync to your account.
-- **The support floor is `0.2`.** `0.1.x` is no longer supported: that persistence generation has no session-handle contract, so reads, the recycle bin, permanent delete and cross-workspace moves cannot be implemented safely. On `0.1.x` the plugin still loads, but the panel reports that DSH 0.2 or later is required instead of guessing a degraded path.
+- **The support floor is `0.2`.** `0.1.x` is no longer supported: that persistence generation has no session-handle contract, so reads, the recycle bin and permanent delete cannot be implemented safely. On `0.1.x` the plugin still loads, but the panel reports that DSH 0.2 or later is required instead of guessing a degraded path.
 - **Older runtimes expose less.** Within the `0.2` line, `0.2.0` and `0.2.1` lack `contextMenus` and the projection cache, so the menu falls back to DOM injection and cold titles fall back to log correction; everything else enables only what can be verified safely.
 
 ## Compatibility
@@ -223,13 +223,14 @@ Supports **DSH `0.2.0` and later** (tested on `0.2.2-rc.5` and `0.3.0-rc.4`), wi
 
 | Upstream runtime | Upstream verification | Baseline behavior (before this compatibility build) |
 |---|---|---|
+| `0.4.x` | Full | Workspace ownership is recorded by `sessionIds`, with directories resolved via `environments.mainDirectory`; cross-workspace moves only change group membership and no longer relocate logs or rewrite frame0; permanent deletion goes through the official `reserveDeletion` reservation and returns 409 when the session is busy instead of detaching first |
 | `0.3.x` | Full | React 19 client runtime; projection-cache reads via `sessionProjections.getProjectionsFromCache`; side conversations (`origin: 'side'`) folded and cascaded as bound children, rewind sessions (`origin: 'rewind'`) treated as ordinary sessions |
 | `0.2.2 – 0.2.x` | Full | Uses official `contextMenus` registration, `settings.section.icon` slot, and `sessionProjectionCache` for zero-I/O cold titles |
 | `0.2.0 – 0.2.1` | Basic | Falls back to DOM menu injection and log-based title correction; remaining actions are gated by capability probing |
 
 > On unverified future runtimes, the plugin probes capabilities via `/archived-sessions/capabilities` and safely disables any operation whose underlying storage contracts cannot be verified.
 >
-> `0.1.x` is no longer supported. Side conversations are new in DSH 0.3: forked from a source session and bound to its lifecycle. The plugin gives them a dedicated badge, folding, cascade delete/restore, and lineage detail; rewind sessions are listed as ordinary sessions per upstream semantics and are never misclassified as branches or subagents. Hovering the version badge in the panel header reveals the active projection read face (`0.2` / `0.3`) for quick runtime-generation verification.
+> `0.1.x` is no longer supported. Side conversations are new in DSH 0.3.0: forked from a source session and bound to its lifecycle. The plugin gives them a dedicated badge, folding, cascade delete/restore, and lineage detail; rewind sessions are listed as ordinary sessions per upstream semantics and are never misclassified as branches or subagents. Hovering the version badge in the panel header reveals the active projection read face (`0.2` / `0.3`) for quick runtime-generation verification.
 
 ### Capability boundaries and the routes around them
 

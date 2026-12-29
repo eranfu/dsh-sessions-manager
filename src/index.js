@@ -13,12 +13,13 @@ import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { createSessionMarkdownBuilder } from './markdown.js'
 import { createStarIndex } from './star-index.js'
-import { workspaceAccount, sessionDirectory, workspaceMainDirectory } from './workspace-directory.js'
+import { workspaceAccount, sessionDirectory, workspaceMainDirectory, resolveArchiveAncestry } from './workspace-directory.js'
 import { visibleSource } from './visible-source.js'
 import { createTagIndex } from './tag-index.js'
 import { createSavedFilters } from './saved-filters.js'
 import { createPendingMoveStore } from './pending-moves.js'
 import { createMoveNoticeStore } from './move-notices.js'
+import { releaseResidentAgent } from './compat/resident-agent.js'
 import { sweepStaleStateTemps } from './state-temp-sweep.js'
 import { aggregateStorage } from './storage-stats.js'
 import { createAutoArchiveStore, pickInactiveCandidates } from './auto-archive.js'
@@ -331,16 +332,24 @@ export function apply(ctx) {
           const account = workspaceAccount(w), live = ctx.get('sessions')
           confirm()
           knownParents.clear()
-          return { entries, key: confirm, account, live, archived: new Set(), directoryComplete: true }
+          return { entries, key: confirm, account, live, archived: new Set(), archivedIds: [], directoryComplete: true }
         }
       } catch (error) { discardUnverified(); throw error }
     }
-    const key = visibilityKey(), archived = new Set(JSON.parse(key))
+    const key = visibilityKey(), archivedIds = JSON.parse(key).map(String), archived = new Set(archivedIds)
     const account = workspaceAccount(w), live = ctx.get('sessions')
     const snapshot = await sessionDirectory({ archived, account, persistence, live, history, knownParents })
     if (!history) assertCurrent(key)
-    if (!history) knownParents = new Map(snapshot.entries.map(e => [e.id, e.header?.parentSession || null]))
-    return { ...snapshot, archived, account, live, key }
+    // [Breach eranfu 2026-12-29 +08:00] rewind 会话的 parentSession 指向已归档的被撤回原会话，
+    // 但自身是独立活动会话；knownParents 仅用于归档祖先快速阻断，遇到 rewind 必须记为 null，
+    // 否则第二次刷新的 previouslyBlocked 会把第一次已放行的活动 rewind 会话误拦掉。
+    if (!history) {
+      knownParents = new Map(snapshot.entries.map(e => [
+        e.id,
+        (e.header && e.header.origin !== 'rewind' ? e.header.parentSession : null) || null,
+      ]))
+    }
+    return { ...snapshot, archived, archivedIds, account, live, key }
   }
 
   async function writeArchived(nextIds) {
@@ -378,6 +387,7 @@ export function apply(ctx) {
       createdAt: meta.createdAt || null,
       ...account.describe(key, meta.cwd),
     }
+    if (meta.lineage) base.lineage = meta.lineage
     // sizeBytes / updatedAt 只在需要的路由里带出（存储分析 / 自动归档 / 会话
     // 列表——3.7.0 起列表也要：分支组时间回退键读 updatedAt）。它们本就来自
     // usage，只是 payload 体积，不引入任何解码。
@@ -904,7 +914,7 @@ export function apply(ctx) {
         results.push({ sessionId: kid, ok: true, ...(await op(kid)) })
         metaCache.invalidate(kid)
       } catch (e) {
-        results.push({ sessionId: kid, ok: false, error: String((e && e.message) || e) })
+        results.push({ sessionId: kid, ok: false, code: e && e.code, error: String((e && e.message) || e) })
       }
     }
     return results
@@ -1115,12 +1125,36 @@ export function apply(ctx) {
       // 删失败就把会话从 SessionStore 里弄丢（issue #36）。
       const hasDeletionReservation = !!(sp && typeof sp.reserveDeletion === 'function')
       if (hasDeletionReservation) {
-        try {
-          if (w && Array.isArray(w.archivedSessionIds) && !w.archivedSessionIds.includes(sid)) {
+        let archiveError = null
+        if (w && Array.isArray(w.archivedSessionIds) && !w.archivedSessionIds.includes(sid)) {
+          try {
             await w.archiveSession(sid, { stopActivity: true })
+          } catch (e) {
+            // 归档失败通常是写句柄被占的前兆。先释放驻留 Agent 再试一次，
+            // 还失败就如实报 409，不再像 3.10.0 那样静默吞掉。
+            archiveError = e
+            try { await releaseResidentAgent(ctx, sid) } catch (ignored) {}
+            try {
+              await w.archiveSession(sid, { stopActivity: true })
+              archiveError = null
+            } catch (retryError) { archiveError = retryError }
           }
+        }
+        // 本进程内打开过的会话即使已归档，Agent 仍在注册表里握着写句柄，
+        // reserveDeletion 会直接 409（PR #38）。删前统一释放一次。
+        try {
+          await releaseResidentAgent(ctx, sid)
         } catch (e) {
-          // 归档失败不阻塞删除：真正兜底的是 reserveDeletion 的占用检测。
+          const error = new Error('无法释放驻留会话的写句柄，已停止永久删除：' + String((e && e.message) || e))
+          error.status = 409
+          error.code = 'DSM_SESSION_BUSY'
+          throw error
+        }
+        if (archiveError) {
+          const error = new Error('无法归档该会话，已停止永久删除：' + String((archiveError && archiveError.message) || archiveError))
+          error.status = 409
+          error.code = 'DSM_SESSION_BUSY'
+          throw error
         }
       } else {
         try {
@@ -1293,6 +1327,9 @@ export function apply(ctx) {
       // stopActivity 让官方先落归档、再请求停止运行中的任务；归档本身不会被
       // 「任务还在跑」挡住（0.3 的接口没有这个语义，所以只在 0.4 走这条）。
       await w.archiveSession(sid, options || {})
+      // archiveSession 只 cancel 回合，不销毁 Agent，写句柄还在（PR #38）。
+      // 进回收站的会话应当彻底停止，这里补一次释放；失败不影响归档结果。
+      try { await releaseResidentAgent(ctx, sid) } catch (e) { /* 释放失败留给彻底删除时再试 */ }
       return { ok: true, archived: !already }
     }
     return mutateArchived(async (list) => {
@@ -1373,7 +1410,7 @@ export function apply(ctx) {
   }
   async function allSessionItemsDetailedImpl(opts, scope) {
     const history = scope !== 'visible'
-    const { entries, directoryComplete, account, live, key, archived: currentArchived } = await directory(history)
+    const { entries, directoryComplete, account, live, key, archived: currentArchived, archivedIds } = await directory(history)
     const entryById = new Map(entries.map(e => [e.id, e]))
     const ids = [...entryById.keys()]
     // Exclude sessions already moved to the recycle bin (软删除): they live in
@@ -1392,12 +1429,25 @@ export function apply(ctx) {
     const visibleIds = ids.filter((id) => !hiddenIds.has(id))
     const hintsReader = createHintsReader()
     if (history) {
+      // [Breach eranfu 2026-12-29 +08:00] 历史模式同时返回归档顺序（archivedOrder）、父子归档继承与零解码头部血缘，
+      // 让已归档父会话下的子代理归入已归档并随行携带血缘分类，同时使最后归档的会话按归档序号排在首位。
       const usage = await collectUsage(entries, key)
-      const items = visibleIds.filter(id => !opts.onlyArchived || currentArchived.has(id)).map(id => {
+      const archiveById = resolveArchiveAncestry(visibleIds, (id) => entryById.get(id)?.header, archivedIds)
+      const targetIds = opts.onlyArchived ? visibleIds.filter((id) => currentArchived.has(id)) : visibleIds
+      const items = targetIds.map((id) => {
         const h = entryById.get(id)?.header
-        const title = projectionTitleOf(live, id) || (isLiveSession(live, id) ? null : hintsReader.titleOf(h)) || null
-        return { ...buildItem(id, { ...h, title }, usage, !!opts.usage, account), archived: currentArchived.has(id) }
+        const arch = archiveById.get(id) || { archived: false, directlyArchived: false, archivedOrder: null }
+        const title = projectionTitleOf(live, id) || (!isLiveSession(live, id) || arch.archived ? hintsReader.titleOf(h) : null) || null
+        const lineage = classifyLineage(h)
+        return {
+          ...buildItem(id, { ...h, title, lineage }, usage, !!opts.usage, account),
+          archived: arch.archived,
+          ...(arch.archived ? { archivedOrder: arch.archivedOrder, directlyArchived: arch.directlyArchived } : {}),
+        }
       })
+      if (opts.onlyArchived) {
+        items.sort((a, b) => Number(b.archivedOrder ?? -1) - Number(a.archivedOrder ?? -1))
+      }
       const { starredSessionIds } = await stars.read(), starred = new Set(starredSessionIds)
       const tagStore = await tags.read()
       for (const item of items) { item.starred = starred.has(item.sessionId); item.tags = tagStore.assignments[item.sessionId] || [] }
@@ -1461,17 +1511,17 @@ export function apply(ctx) {
       // metaCache（persisted.get 里的 cwd 可能因移动会话而陈旧）。
       // 完全未命中的会话也不能丢 cwd/createdAt——它们来自 list header，零成本
       // 且是工作区归属/创建时间的权威来源；只有标题允许占位等后台预热（issue #8）。
+      const header = entryById.get(id)?.header || null
+      const lineage = classifyLineage(header)
       let meta = metaCache.get(id, statsById.get(id)) || persisted.get(id) || projectionMeta.get(id) || null
       if (!meta) {
         meta = { title: null, cwd: null, createdAt: null }
-        const entry = entryById.get(id)
-        const header = entry && entry.header ? entry.header : null
         if (header) {
           if (typeof header.cwd === 'string') meta.cwd = header.cwd
           if (header.createdAt != null) meta.createdAt = header.createdAt
         }
       }
-      const it = buildItem(id, meta, usage, !!opts.usage, account)
+      const it = buildItem(id, lineage ? { ...meta, lineage } : meta, usage, !!opts.usage, account)
       items.push({ ...it, archived: currentArchived.has(it.sessionId) })
     }
     // Annotate stars & tags; GC only when we have a trustworthy id baseline, so a
@@ -1660,7 +1710,7 @@ export function apply(ctx) {
     // 血缘分类（issue #6 + T1/3.7.0 + 3.8.1）：结构分类（子代理 / fork 分支）来自
     // list snapshot 的 header，零解码。空白（empty）是**三态**：null=未知（等后台
     // refine 队列精判）、true/false=已判定（来自进程内缓存、empty-scan 持久层
-    // ——sz 指纹一致 + 14 天 TTL 内才可信——或官方投影的 blank 预筛）。
+    // ——jsonl1 指纹一致 + 14 天 TTL 内才可信——或官方投影的 blank 预筛）。
     // 请求路径零解码承诺由此成立：超过解码上限的日志「必有内容」按事实直接给 false；
     // legacy 无 sizeBytes 观测 → 永不候选、恒未知（与旧行为一致）。普通会话只在
     // 真判空时建条目，「误隐藏」在结构上不可能来自体积法（该路径已整体退役）。
@@ -1688,7 +1738,11 @@ export function apply(ctx) {
           verdict = !!mem.empty
         } else {
           const rec = emptyStore && emptyStore[id]
-          if (rec && rec.fingerprint === `sz:${size}` && nowTs - (rec.updatedAt || 0) <= EMPTY_VERDICT_TTL_MS) {
+          // jsonl1 代表已覆盖「0 事件物理完整性保护」。旧 sz 的非空结论仍可信；
+          // 旧 sz 的空白结论可能来自被官方静默读成 events:[] 的损坏日志，只重验这一类。
+          const currentVerdict = rec && rec.fingerprint === `jsonl1:${size}`
+          const legacyNonempty = rec && rec.fingerprint === `sz:${size}` && rec.empty !== 1
+          if (rec && (currentVerdict || legacyNonempty) && nowTs - (rec.updatedAt || 0) <= EMPTY_VERDICT_TTL_MS) {
             verdict = rec.empty === 1
             emptyScanCache.set(id, { sizeBytes: size, empty: verdict })
           }
@@ -1794,7 +1848,7 @@ export function apply(ctx) {
             // 最小信息（source 对象 + removedCount），绝不把消息正文带进内存。
             assertCurrent(desc.scope)
             const events = []
-            await persistence.inspectSession(id, { onEvents: (b) => {
+            await persistence.inspectSession(id, { verifyIntegrity: true, onEvents: (b) => {
               for (const ev of b || []) {
                 if (events.length >= 64) break
                 if (!ev) { events.push(undefined); continue }
@@ -1816,7 +1870,7 @@ export function apply(ctx) {
             assertCurrent(desc.scope)
             const isEmpty = isEmptyEventTypes(events)
             emptyScanCache.set(id, { sizeBytes: desc.sizeBytes, empty: isEmpty })
-            persistBatch[id] = { empty: isEmpty ? 1 : 0, fingerprint: `sz:${desc.sizeBytes}`, updatedAt: Date.now() }
+            persistBatch[id] = { empty: isEmpty ? 1 : 0, fingerprint: `jsonl1:${desc.sizeBytes}`, updatedAt: Date.now() }
           } catch (e) {
             // 失败兜底：非空（止 churn），但只进内存，不落盘。
             try { assertCurrent(desc.scope); emptyScanCache.set(id, { sizeBytes: desc.sizeBytes, empty: false }) } catch {}
@@ -1899,7 +1953,7 @@ export function apply(ctx) {
       meta = (live && live.header) || null
       try { (Array.isArray(live.events) ? [...live.events] : []).forEach(absorb) } catch (e) { /* empty */ }
     } else {
-      const summary = await persistence.inspectSession(sid, { signal, onEvents: (batch) => { for (const ev of batch) absorb(ev) } })
+      const summary = await persistence.inspectSession(sid, { signal, verifyIntegrity: true, onEvents: (batch) => { for (const ev of batch) absorb(ev) } })
       if (!summary || !summary.meta) throw new Error('找不到该会话的记录（会话不存在）')
       meta = summary.meta
     }
@@ -2000,9 +2054,24 @@ export function apply(ctx) {
   // 1d9e0bc 的现有行为。
   // 验证：临时探针用同一条事件喂两个 id——已归档的必须不写缓存，未归档对照仍必须写
   // 入（证明观察点没失效）。修复前归档那个失败，修复后两者均符合预期。
-  function titleCacheAdmits(id) {
+  function titleCacheAdmits(id, header = null) {
     try {
-      return !archivedState().archivedSessionIds.some((value) => String(value) === String(id))
+      const archived = new Set(archivedState().archivedSessionIds.map(String))
+      const key = String(id)
+      if (archived.has(key)) return false
+      // [Breach eranfu 2026-12-29 +08:00] 已归档父会话的子代理自身不在 archivedSessionIds 中；
+      // 若迟到的 session/title 携带子代理 header 或命中已知父链，同样拒绝写入 authorityTitleCache。
+      const seen = new Set([key])
+      const origin = header && typeof header === 'object' ? header.origin : null
+      let cursor = origin === 'rewind'
+        ? null
+        : (header && header.parentSession != null ? String(header.parentSession) : knownParents.get(key) || null)
+      while (cursor && !seen.has(cursor)) {
+        if (archived.has(cursor)) return false
+        seen.add(cursor)
+        cursor = knownParents.get(cursor) || null
+      }
+      return true
     } catch (error) {
       return authorityTitleCache.has(id)
     }
@@ -2016,7 +2085,7 @@ export function apply(ctx) {
         // A late rename is not visibility admission: an archived session must not be
         // re-admitted into the in-memory title cache by an event alone.
         const id = String(session.id)
-        if (titleCacheAdmits(id)) authorityTitleCache.set(id, event.data.title)
+        if (titleCacheAdmits(id, session && session.header)) authorityTitleCache.set(id, event.data.title)
       }
     }))
 
@@ -2298,7 +2367,14 @@ export function apply(ctx) {
             try { await emptyIndex.remove([kid]) } catch (e) {}
             return r
           })
-          json(res, { ...out, cascaded: cascaded.filter((r) => r.ok).length })
+          const cascadedFailed = cascaded
+            .filter((r) => !r.ok)
+            .map((r) => ({ sessionId: r.sessionId, code: r.code, error: r.error }))
+          json(res, {
+            ...out,
+            cascaded: cascaded.filter((r) => r.ok).length,
+            ...(cascadedFailed.length ? { cascadedFailed } : {}),
+          })
         } catch (e) {
           json(res, { ok: false, code: e && e.code, error: String((e && e.message) || e) }, errorStatus(e))
         }
@@ -2355,7 +2431,7 @@ export function apply(ctx) {
                 try { await emptyIndex.remove([kid]) } catch (e) {}
                 return r
               })
-            } catch (e) { results.push({ sessionId: sid, ok: false, error: String((e && e.message) || e) }) }
+            } catch (e) { results.push({ sessionId: sid, ok: false, code: e && e.code, error: String((e && e.message) || e) }) }
           }
           json(res, { ok: true, purged: results.filter((r) => r.ok).length, results })
         } catch (e) {
@@ -2589,6 +2665,7 @@ export function apply(ctx) {
             const builder = createSessionMarkdownBuilder({ id: sid })
             const summary = await persistence.inspectSession(sid, {
               signal: ac.signal,
+              verifyIntegrity: true,
               onEvents: (batch) => builder.addEvents(batch),
             })
             if (!summary || !summary.meta) {

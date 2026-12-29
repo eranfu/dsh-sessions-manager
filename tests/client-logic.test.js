@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { PANEL_RENDER_STEP, rangeSelectIds, visibleSlice, aliveSessionCount, applyTagFilter, ascBranchTime, authoritativeTitleForFirstPaint, branchTimeKey, cascadeNoun, collapsedVisibleTotal, countRenderedVisible, effectiveTitleOf, filterShapeFromSaved, filterSnapshotOf, foldBranches, foldOrphanSubagents, foldSubagents, isBoundChildInfo, kidsKindOf, matchWorkspaceFilter, openSubagentToast, overflowPlan, pathTail, remainingRows, shortId, shouldHideEmptyGroup, STAR_ICON_KEYS, starMenuIconKey, MENU_ICON_KEYS, unreadMenuIconKey, starMenuLabel, starredOf, tagDeleteConfirm, titleBackfillDecision, TOAST_MAX_MS, TOAST_MIN_MS, toastDurationFor, WS_GONE, WS_UNGROUPED } from '../src/client/logic.js'
+import { PANEL_RENDER_STEP, rangeSelectIds, visibleSlice, aliveSessionCount, applyTagFilter, ascBranchTime, authoritativeTitleForFirstPaint, branchTimeKey, cascadeNoun, collapsedVisibleTotal, comparePanelSessions, countRenderedVisible, effectiveTitleOf, filterShapeFromSaved, filterSnapshotOf, foldBranches, foldOrphanSubagents, foldSubagents, isBoundChildInfo, kidsKindOf, matchWorkspaceFilter, mergeSessionLineage, openSubagentToast, overflowPlan, pathTail, remainingRows, shortId, shouldHideEmptyGroup, STAR_ICON_KEYS, starMenuIconKey, MENU_ICON_KEYS, unreadMenuIconKey, starMenuLabel, starredOf, tagDeleteConfirm, titleBackfillDecision, TOAST_MAX_MS, TOAST_MIN_MS, toastDurationFor, WS_GONE, WS_UNGROUPED } from '../src/client/logic.js'
 
 test('authoritative title only corrects the first cold paint', () => {
   assert.equal(authoritativeTitleForFirstPaint({ firstPaint: true, rendered: '旧 header', authoritative: '最新标题' }), '最新标题')
@@ -939,4 +939,58 @@ test('openSubagentToast side guidance points at the source session panel, not th
   assert.ok(openSubagentToast('ok', '', 'panel', 'side').text.includes('旁支'))
   // 未传 origin 的旧调用行为不变。
   assert.ok(openSubagentToast('ok', '', 'panel').text.includes('子代理'))
+})
+
+// ---- matchWorkspaceFilter：0.4 归属改按 workspaceId（PR #35）----------------
+test('matches by workspaceId when 0.4 provides one, even under a shared main dir', () => {
+  const a = { workspaceId: 'ws-a', workspacePath: '/repo/shared', hasWorkspace: true }
+  const b = { workspaceId: 'ws-b', workspacePath: '/repo/shared', hasWorkspace: true }
+  assert.equal(matchWorkspaceFilter(a, 'ws-a'), true)
+  assert.equal(matchWorkspaceFilter(b, 'ws-a'), false)
+  // 同一个主目录下有两个工作区，按 path 选会把另一个也筛进来
+  assert.equal(matchWorkspaceFilter(a, '/repo/shared'), false)
+})
+
+test('falls back to workspacePath on items without workspaceId', () => {
+  const it = { workspacePath: '/w1', hasWorkspace: true }
+  assert.equal(matchWorkspaceFilter(it, '/w1'), true)
+  assert.equal(matchWorkspaceFilter(it, '/w2'), false)
+})
+
+test('comparePanelSessions orders archived view by archive sequence (newest archived first) while active views stay by createdAt', () => {
+  const items = [
+    { sessionId: 'created-today-archived-earlier', createdAt: 1798530000000, archived: true, archivedOrder: 10, directlyArchived: true },
+    { sessionId: 'created-dec16-archived-just-now', createdAt: 1797421403296, archived: true, archivedOrder: 25, directlyArchived: true },
+    { sessionId: 'subagent-of-dec16', createdAt: 1798531000000, archived: true, archivedOrder: 25, directlyArchived: false },
+  ]
+  const newestArchived = [...items].sort((a, b) => comparePanelSessions(a, b, { filter: 'archived', sortBy: 'newest' }))
+  assert.deepEqual(newestArchived.map((x) => x.sessionId), [
+    'created-dec16-archived-just-now',
+    'subagent-of-dec16',
+    'created-today-archived-earlier',
+  ])
+  const oldestArchived = [...items].sort((a, b) => comparePanelSessions(a, b, { filter: 'archived', sortBy: 'oldest' }))
+  assert.deepEqual(oldestArchived.map((x) => x.sessionId), [
+    'created-today-archived-earlier',
+    'subagent-of-dec16',
+    'created-dec16-archived-just-now',
+  ])
+  const activeNewest = [...items].sort((a, b) => comparePanelSessions(a, b, { filter: 'active', sortBy: 'newest' }))
+  assert.deepEqual(activeNewest.map((x) => x.sessionId), [
+    'subagent-of-dec16',
+    'created-today-archived-earlier',
+    'created-dec16-archived-just-now',
+  ])
+})
+
+test('mergeSessionLineage preserves item-level zero-decode lineage for archived subagents while overlaying sidebar empty verdicts', () => {
+  const sessions = [
+    { sessionId: 'arch-sub', lineage: { origin: 'subagent', parentSession: 'arch-root', delegationDepth: 1 } },
+    { sessionId: 'act-root', lineage: { origin: null, parentSession: 'src-root', delegationDepth: 0 } },
+  ]
+  const sidebar = { 'act-root': { origin: null, parentSession: 'src-root', delegationDepth: 0, empty: true } }
+  const merged = mergeSessionLineage(sessions, sidebar)
+  assert.equal(isBoundChildInfo(merged['arch-sub']), true)
+  assert.equal(merged['arch-sub'].parentSession, 'arch-root')
+  assert.equal(merged['act-root'].empty, true)
 })
